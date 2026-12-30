@@ -117,11 +117,18 @@ Implemented: formats 1/8/9. Not implemented: legacy formats, block state
 upgrading (old worlds store old names/states and need Bedrock's upgrade
 schemas applied), and biomes.
 
-## Data3D (not implemented)
+## Data3D (implemented, `obsidian_level::decode_data3d`)
 
 512 bytes of heightmap (256 x i16 LE), then one paletted biome storage per
-sub-chunk (palette entries are i32 biome ids; header `0xff` = same as the
-storage below). Needed for biome tints and later gameplay.
+sub-chunk from the dimension's lowest:
+
+* header `bits << 1 | 1` (the low bit is set: entries are ids, not NBT);
+* `bits = 0`: a single `i32` id follows, **no** palette length (BDS writes
+  `01 <id>` for uniform sections);
+* otherwise the packed words, `i32` palette length, `i32` ids;
+* `0xff`: same storage as the one below.
+
+Numeric ids: see [assets.md](assets.md#biomes).
 
 ## Test data
 

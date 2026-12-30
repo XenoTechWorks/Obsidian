@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
 use obsidian_assets::TextureSet;
+use obsidian_assets::biome::BiomeTable;
 use obsidian_core::{ChunkPos, Dimension};
 use obsidian_mesh::{Neighborhood, SectionMesh, mesh_section};
 use obsidian_render::{MeshId, Renderer};
@@ -69,16 +70,16 @@ pub struct Streamer {
 }
 
 impl Streamer {
-    pub fn new(source: Source, registry: Arc<BlockRegistry>, textures: Arc<TextureSet>, view_distance: i32, threads: usize) -> Self {
+    pub fn new(source: Source, registry: Arc<BlockRegistry>, textures: Arc<TextureSet>, biomes: Arc<BiomeTable>, view_distance: i32, threads: usize) -> Self {
         let (job_tx, job_rx) = crossbeam_channel::unbounded::<Job>();
         let (done_tx, done_rx) = crossbeam_channel::unbounded::<Done>();
         let source = Arc::new(source);
         for i in 0..threads {
             let (rx, tx) = (job_rx.clone(), done_tx.clone());
-            let (source, registry, textures) = (source.clone(), registry.clone(), textures.clone());
+            let (source, registry, textures, biomes) = (source.clone(), registry.clone(), textures.clone(), biomes.clone());
             std::thread::Builder::new()
                 .name(format!("chunk-worker-{i}"))
-                .spawn(move || worker(rx, tx, source, registry, textures))
+                .spawn(move || worker(rx, tx, source, registry, textures, biomes))
                 .expect("spawn chunk worker");
         }
         Self {
@@ -230,7 +231,7 @@ impl Streamer {
     }
 }
 
-fn worker(jobs: Receiver<Job>, done: Sender<Done>, source: Arc<Source>, registry: Arc<BlockRegistry>, textures: Arc<TextureSet>) {
+fn worker(jobs: Receiver<Job>, done: Sender<Done>, source: Arc<Source>, registry: Arc<BlockRegistry>, textures: Arc<TextureSet>, biomes: Arc<BiomeTable>) {
     for job in jobs {
         let result = match job {
             Job::Load(pos) => {
@@ -247,7 +248,7 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, source: Arc<Source>, registry
                 Done::Loaded(pos, column)
             }
             Job::Mesh(pos, hood, ys) => {
-                let meshes = ys.into_iter().filter_map(|y| mesh_section(&hood, y, &registry, &textures).map(|m| (y, m))).collect();
+                let meshes = ys.into_iter().filter_map(|y| mesh_section(&hood, y, &registry, &textures, &biomes).map(|m| (y, m))).collect();
                 Done::Meshed(pos, meshes)
             }
         };

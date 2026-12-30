@@ -67,11 +67,14 @@ pub struct ChunkColumn {
     dimension: Dimension,
     /// Index 0 is the dimension's lowest sub-chunk. `None` means all air.
     subchunks: Vec<Option<Box<SubChunk>>>,
+    /// Biome ids per sub-chunk, same indexing. `None` means unknown (the
+    /// source had no biome data for that section).
+    biomes: Vec<Option<Box<PalettedStorage<u32>>>>,
 }
 
 impl ChunkColumn {
     pub fn new(pos: ChunkPos, dimension: Dimension) -> Self {
-        Self { pos, dimension, subchunks: vec![None; dimension.subchunk_count()] }
+        Self { pos, dimension, subchunks: vec![None; dimension.subchunk_count()], biomes: vec![None; dimension.subchunk_count()] }
     }
 
     pub fn pos(&self) -> ChunkPos {
@@ -112,6 +115,26 @@ impl ChunkColumn {
     pub fn subchunks(&self) -> impl Iterator<Item = (i8, &SubChunk)> {
         let min = self.dimension.min_subchunk();
         self.subchunks.iter().enumerate().filter_map(move |(i, s)| s.as_deref().map(|s| (min + i as i8, s)))
+    }
+
+    /// Sets a sub-chunk's biome storage. Returns false if Y is out of range.
+    pub fn set_biomes(&mut self, subchunk_y: i8, biomes: Option<PalettedStorage<u32>>) -> bool {
+        match self.slot(subchunk_y) {
+            Some(i) => {
+                self.biomes[i] = biomes.map(Box::new);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn biomes(&self, subchunk_y: i8) -> Option<&PalettedStorage<u32>> {
+        self.slot(subchunk_y).and_then(|i| self.biomes[i].as_deref())
+    }
+
+    /// Biome id at an absolute position, if known.
+    pub fn biome(&self, pos: BlockPos) -> Option<u32> {
+        self.biomes(pos.subchunk_y()).map(|b| b.get(pos.local()))
     }
 
     /// Block at an absolute position inside this column (X/Z are wrapped).

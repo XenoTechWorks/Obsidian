@@ -7,6 +7,7 @@
 //!
 //! See `obsidian --help` for options.
 
+mod assets;
 mod camera;
 mod frustum;
 mod streaming;
@@ -18,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use glam::{DVec3, Vec3};
-use obsidian_assets::{ResourcePack, TextureSet};
+use obsidian_assets::TextureSet;
+use obsidian_assets::biome::BiomeTable;
 use obsidian_core::{ChunkPos, Dimension};
 use obsidian_platform::winit::application::ApplicationHandler;
 use obsidian_platform::winit::dpi::PhysicalSize;
@@ -42,6 +44,7 @@ Obsidian: an independent Minecraft Bedrock Edition engine (early development)
 USAGE:
     obsidian [OPTIONS]
     obsidian info <WORLD_DIR>
+    obsidian assets [--assets <DIR>] [--world <DIR>]   Report what the asset importer finds
 
 WORLD (pick one; default is --test-terrain):
     --world <DIR>          Open a Bedrock world folder (contains level.dat and db/), read-only
@@ -50,9 +53,11 @@ WORLD (pick one; default is --test-terrain):
     --seed <N>             Seed for --test-terrain [default: 1]
 
 ASSETS:
-    --assets <DIR>         Resource pack from your own Bedrock install (a vanilla pack folder,
-                           or an install/extracted folder containing resource_packs/vanilla).
-                           Without it, blocks use generated missing-texture patterns.
+    --assets <DIR>         Bedrock installation to import from (a folder with resource_packs/,
+                           e.g. an MCPELauncher version folder). Default: $OBSIDIAN_BEDROCK_DIR,
+                           else the MCPELauncher version matching Obsidian's target (or newest).
+    --pack <DIR>           Extra resource pack on top of vanilla (repeatable)
+    --no-assets            Use generated missing-texture patterns
 
 VIEW:
     --view-distance <N>    Chunk radius [default: 8]
@@ -85,6 +90,8 @@ enum WorldChoice {
 struct Args {
     world: WorldChoice,
     assets: Option<PathBuf>,
+    no_assets: bool,
+    packs: Vec<PathBuf>,
     view_distance: i32,
     pos: Option<DVec3>,
     look: Option<(f32, f32)>,
@@ -101,6 +108,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut a = Args {
         world: WorldChoice::Test(1),
         assets: None,
+        no_assets: false,
+        packs: Vec::new(),
         view_distance: 8,
         pos: None,
         look: None,
@@ -132,6 +141,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--test-terrain" => test = true,
             "--seed" => seed = value()?.parse()?,
             "--assets" => a.assets = Some(value()?.into()),
+            "--no-assets" => a.no_assets = true,
+            "--pack" => a.packs.push(value()?.into()),
             "--view-distance" => a.view_distance = value()?.parse::<i32>()?.clamp(2, 64),
             "--pos" => {
                 let v: Vec<f64> = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?;
@@ -185,6 +196,7 @@ struct App {
     renderer: Option<Renderer>,
     streamer: Option<Streamer>,
     textures: Arc<TextureSet>,
+    biomes: Arc<BiomeTable>,
     texture_generation: u64,
     last_texture_upload: Instant,
     camera: Camera,
@@ -202,16 +214,7 @@ struct App {
 
 impl App {
     fn new(args: Args) -> Result<Self> {
-        let textures = match &args.assets {
-            Some(dir) => {
-                let pack_dir = ResourcePack::find_vanilla(dir).with_context(|| format!("no resource pack (manifest.json) found under {}", dir.display()))?;
-                Arc::new(TextureSet::from_pack(ResourcePack::open(pack_dir)?)?)
-            }
-            None => {
-                tracing::warn!("no --assets given: blocks are drawn with generated missing-texture patterns");
-                Arc::new(TextureSet::placeholders())
-            }
-        };
+        let assets::Loaded { textures, biomes } = assets::load(args.assets.as_deref(), args.no_assets, &args.packs)?;
         let (pos, look) = (args.pos, args.look);
         let camera = Camera::new(pos.unwrap_or(DVec3::new(0.5, 100.0, 0.5)), look.map_or(-45.0, |l| l.0), look.map_or(25.0, |l| l.1));
         Ok(Self {
@@ -220,6 +223,7 @@ impl App {
             renderer: None,
             streamer: None,
             textures,
+            biomes,
             texture_generation: 0,
             last_texture_upload: Instant::now(),
             camera,
@@ -276,7 +280,7 @@ impl App {
                 Source::Level { world: Box::new(world), available }
             }
         };
-        self.streamer = Some(Streamer::new(source, registry, self.textures.clone(), self.args.view_distance, self.args.threads));
+        self.streamer = Some(Streamer::new(source, registry, self.textures.clone(), self.biomes.clone(), self.args.view_distance, self.args.threads));
         self.renderer = Some(renderer);
         self.window = Some(window);
         self.started = Instant::now();
@@ -473,6 +477,11 @@ impl ApplicationHandler for App {
 
 fn main() -> Result<()> {
     let mut argv = std::env::args().skip(1).peekable();
+    if argv.peek().map(String::as_str) == Some("assets") {
+        argv.next();
+        obsidian_log::init(None)?;
+        return assets::report(argv);
+    }
     if argv.peek().map(String::as_str) == Some("info") {
         argv.next();
         let path = argv.next().context("usage: obsidian info <WORLD_DIR>")?;

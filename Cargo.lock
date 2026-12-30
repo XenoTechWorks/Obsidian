@@ -1080,6 +1080,9 @@ name = "obsidian-assets"
 version = "0.1.0"
 dependencies = [
  "image",
+ "obsidian-core",
+ "obsidian-level",
+ "obsidian-world",
  "serde_json",
  "thiserror 2.0.27",
  "tracing",

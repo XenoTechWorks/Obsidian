@@ -26,8 +26,12 @@ pub struct BlocksJson {
 
 impl BlocksJson {
     pub fn from_value(v: &Value) -> Self {
+        v.as_object().map(Self::from_map).unwrap_or_default()
+    }
+
+    /// From the merged top-level object.
+    pub fn from_map(obj: &serde_json::Map<String, Value>) -> Self {
         let mut blocks = HashMap::new();
-        let Some(obj) = v.as_object() else { return Self::default() };
         for (name, def) in obj {
             let Some(tex) = def.get("textures") else { continue };
             let keys = match tex {

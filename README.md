@@ -37,15 +37,31 @@ cargo run --release -- --flat
 # Open a Bedrock world folder read-only (close it in the game/server first)
 cargo run --release -- --world "/path/to/minecraftWorlds/<world>"
 
-# Use textures from your own Bedrock installation's vanilla resource pack
-cargo run --release -- --world <dir> --assets "/path/to/resource_packs/vanilla"
+# Pick a specific Bedrock installation to import assets from
+cargo run --release -- --world <dir> --assets "/path/to/installation"
+
+# What the asset importer finds (installations, packs, coverage)
+cargo run --release -- assets --world <dir>
 
 # Print a world's level.dat summary
 cargo run --release -- info <world dir>
 ```
 
-Without `--assets`, blocks are drawn with generated missing-texture patterns
-(one colour per block type). `--help` lists every option.
+### Assets
+
+Textures, biome colours and other game data are read at start-up from a
+Bedrock installation you own, and never copied into the repository. Obsidian
+looks for:
+
+1. `--assets <dir>` or `$OBSIDIAN_BEDROCK_DIR`;
+2. the Android version installed with
+   [MCPELauncher](https://mcpelauncher.readthedocs.io/) (Flatpak or native),
+   preferring the version Obsidian targets.
+
+MCPELauncher is only used as a place to read files from; Obsidian does not
+run or link anything from it. Without an installation, blocks are drawn with
+generated missing-texture patterns (one colour per block type). `--pack
+<dir>` adds your own resource packs on top. `--help` lists every option.
 
 Controls: click to capture the mouse, Esc to release; WASD to move,
 Space/Shift for up/down, Ctrl for speed, mouse wheel to change speed, F2 for
@@ -61,7 +77,7 @@ a screenshot.
 | `crates/obsidian-nbt` | Bedrock NBT (little-endian and network) |
 | `crates/obsidian-leveldb` | read-only reader for Mojang's LevelDB fork |
 | `crates/obsidian-level` | Bedrock world reader |
-| `crates/obsidian-assets` | resource packs, `.brarchive`, block textures |
+| `crates/obsidian-assets` | installation discovery, pack stacks, `.brarchive`, block textures, biome colours, entity geometry |
 | `crates/obsidian-mesh` | sub-chunk meshing |
 | `crates/obsidian-render` | Vulkan renderer (ash) |
 | `crates/obsidian-platform` | window and input (winit) |

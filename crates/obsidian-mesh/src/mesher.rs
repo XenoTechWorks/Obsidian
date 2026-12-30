@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use obsidian_assets::{BlockTextures, Face, TextureSet};
+use obsidian_assets::biome::BiomeTable;
+use obsidian_assets::{BlockTextures, Face, Material, TextureSet, TintKind};
 use obsidian_core::{ChunkPos, LocalPos};
-use obsidian_world::{BlockId, BlockRegistry, BlockShape, ChunkColumn};
+use obsidian_world::{BlockId, BlockRegistry, BlockShape, ChunkColumn, StateValue};
 
 use crate::{SectionMesh, Vertex};
 
@@ -80,13 +81,32 @@ fn gather(n: &Neighborhood, section_y: i8) -> Padded {
     Padded { blocks }
 }
 
+/// Bit in [`Vertex::flags`]: the layer's alpha is an overlay mask; the
+/// shader tints only where alpha is set and draws the face opaque.
+pub const FLAG_OVERLAY: u8 = 1 << 1;
+
 #[derive(Clone, Copy)]
 struct Info {
     shape: BlockShape,
     tex: BlockTextures,
     /// Liquids of the same family merge faces (water with flowing_water).
     liquid_family: u8,
+    /// Hides the faces of neighbours behind it.
+    occludes: bool,
+    /// Drawn in the blended pass.
+    blend: bool,
+    /// `pillar_axis` / `axis`: 0 = y (default), 1 = x, 2 = z.
+    axis: u8,
 }
+
+const AIR_INFO: Info = Info {
+    shape: BlockShape::Air,
+    tex: BlockTextures { layers: [0; 6], tint_mask: 0, overlay_mask: 0, tint: TintKind::None, material: Material::Opaque, placeholder: false },
+    liquid_family: 0,
+    occludes: false,
+    blend: false,
+    axis: 0,
+};
 
 struct Cache<'a> {
     registry: &'a BlockRegistry,
@@ -100,18 +120,47 @@ impl Cache<'_> {
             return *i;
         }
         let shape = self.registry.shape(id);
-        let name = self.registry.with_state(id, |s| s.name().to_string()).unwrap_or_default();
-        let tex = if matches!(shape, BlockShape::Air | BlockShape::Unsupported) {
-            BlockTextures { layers: [0; 6], tint_mask: 0, tint: [255; 3] }
+        let (name, axis) = self
+            .registry
+            .with_state(id, |s| {
+                let axis = match s.state("pillar_axis").or_else(|| s.state("axis")) {
+                    Some(StateValue::String(a)) if a == "x" => 1,
+                    Some(StateValue::String(a)) if a == "z" => 2,
+                    _ => 0,
+                };
+                (s.name().to_string(), axis)
+            })
+            .unwrap_or_default();
+        let i = if matches!(shape, BlockShape::Air | BlockShape::Unsupported) {
+            Info { shape, ..AIR_INFO }
         } else {
-            self.textures.block(&name)
+            let tex = self.textures.block(&name);
+            // The texture's alpha decides cube materials; without pack
+            // textures fall back to the shape table.
+            let material = if tex.placeholder {
+                match shape {
+                    BlockShape::CutoutCube => Material::Cutout,
+                    BlockShape::TranslucentCube => Material::Blend,
+                    _ => Material::Opaque,
+                }
+            } else {
+                tex.material
+            };
+            let liquid_family = match name.as_str() {
+                "minecraft:water" | "minecraft:flowing_water" => 1,
+                "minecraft:lava" | "minecraft:flowing_lava" => 2,
+                _ => 0,
+            };
+            let cube = matches!(shape, BlockShape::Cube | BlockShape::CutoutCube | BlockShape::TranslucentCube);
+            Info {
+                shape,
+                tex,
+                liquid_family,
+                occludes: cube && material == Material::Opaque,
+                blend: (cube && material == Material::Blend) || (liquid_family == 1),
+                axis,
+            }
         };
-        let liquid_family = match name.as_str() {
-            "minecraft:water" | "minecraft:flowing_water" => 1,
-            "minecraft:lava" | "minecraft:flowing_lava" => 2,
-            _ => 0,
-        };
-        let i = Info { shape, tex, liquid_family };
         self.map.insert(id, i);
         i
     }
@@ -142,12 +191,13 @@ const UVS: [[u8; 2]; 4] = [[0, 0], [0, 16], [16, 16], [16, 0]];
 const AO_CURVE: [f32; 4] = [1.0, 0.8, 0.65, 0.5];
 
 /// Builds the mesh of one sub-chunk. Returns `None` if nothing is visible.
-pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, textures: &TextureSet) -> Option<SectionMesh> {
+pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, textures: &TextureSet, biomes: &BiomeTable) -> Option<SectionMesh> {
     let sub = n.center().subchunk(section_y)?;
     if sub.is_empty() {
         return None;
     }
     let padded = gather(n, section_y);
+    let biomes_store = n.center().biomes(section_y);
     let mut cache = Cache { registry, textures, map: HashMap::new() };
     let mut opaque = Builder::default();
     let mut translucent = Builder::default();
@@ -160,35 +210,43 @@ pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, t
                     continue;
                 }
                 let info = cache.info(id);
+                if matches!(info.shape, BlockShape::Air | BlockShape::Unsupported) {
+                    continue;
+                }
+                let biome = biomes_store.map(|b| b.get(LocalPos::new(x as u8, y as u8, z as u8)));
+                let tint = biomes.tint(biome, info.tex.tint);
                 match info.shape {
                     BlockShape::Air | BlockShape::Unsupported => {}
-                    BlockShape::Cross => opaque.cross(x, y, z, &info.tex),
+                    BlockShape::Cross => opaque.cross(x, y, z, &info.tex, tint),
                     BlockShape::Cube | BlockShape::CutoutCube | BlockShape::TranslucentCube => {
-                        let target = if info.shape == BlockShape::TranslucentCube { &mut translucent } else { &mut opaque };
+                        let target = if info.blend { &mut translucent } else { &mut opaque };
                         for f in &FACES {
                             let [nx, ny, nz] = f.normal;
                             let nid = padded.get(x + nx, y + ny, z + nz);
                             let ninfo = cache.info(nid);
-                            let hidden = ninfo.shape.occludes() || (info.shape == BlockShape::TranslucentCube && nid == id);
+                            // Blended blocks hide faces between copies of themselves (glass panes of
+                            // ice look solid); cutout blocks (leaves) keep them, as Bedrock's fancy mode.
+                            let hidden = ninfo.occludes || (info.blend && nid == id);
                             if hidden {
                                 continue;
                             }
                             let ao = ambient_occlusion(&padded, &mut cache, x, y, z, f);
-                            target.cube_face(x, y, z, f, &info.tex, ao, 16, 255);
+                            target.cube_face(x, y, z, f, &info, tint, ao, 16, 255);
                         }
                     }
                     BlockShape::Liquid => {
                         let above = cache.info(padded.get(x, y + 1, z));
                         let top: u16 = if above.liquid_family == info.liquid_family { 16 } else { 14 };
-                        let alpha = if info.liquid_family == 1 { 180 } else { 255 };
+                        // Water opacity comes from the biome; lava is opaque.
+                        let alpha = if info.blend { tint[3] } else { 255 };
                         let target = if alpha < 255 { &mut translucent } else { &mut opaque };
                         for f in &FACES {
                             let [nx, ny, nz] = f.normal;
                             let ninfo = cache.info(padded.get(x + nx, y + ny, z + nz));
-                            if ninfo.shape.occludes() || ninfo.liquid_family == info.liquid_family {
+                            if ninfo.occludes || ninfo.liquid_family == info.liquid_family {
                                 continue;
                             }
-                            target.cube_face(x, y, z, f, &info.tex, [1.0; 4], top, alpha);
+                            target.cube_face(x, y, z, f, &info, tint, [1.0; 4], top, alpha);
                         }
                     }
                 }
@@ -221,7 +279,7 @@ fn ambient_occlusion(p: &Padded, cache: &mut Cache<'_>, x: i32, y: i32, z: i32, 
                 k += 1;
             }
         }
-        let solid = |cache: &mut Cache<'_>, d: [i32; 3]| cache.info(p.get(x + nx + d[0], y + ny + d[1], z + nz + d[2])).shape.occludes();
+        let solid = |cache: &mut Cache<'_>, d: [i32; 3]| cache.info(p.get(x + nx + d[0], y + ny + d[1], z + nz + d[2])).occludes;
         let s1 = solid(cache, steps[0]);
         let s2 = solid(cache, steps[1]);
         let corner = solid(cache, [steps[0][0] + steps[1][0], steps[0][1] + steps[1][1], steps[0][2] + steps[1][2]]);
@@ -238,24 +296,45 @@ struct Builder {
 }
 
 impl Builder {
+    /// Which texture face and quarter-turn rotation a geometric face takes
+    /// for a block lying along `axis`.
+    fn oriented(face: Face, axis: u8) -> (Face, usize) {
+        match (axis, face) {
+            // Along X: the ends face east/west, the bark turns on the other faces.
+            (1, Face::East | Face::West) => (Face::Up, 1),
+            (1, Face::Up | Face::Down) => (Face::North, 1),
+            (1, f) => (f, 1),
+            // Along Z: the ends face north/south.
+            (2, Face::North | Face::South) => (Face::Up, 0),
+            (2, Face::Up | Face::Down) => (Face::North, 0),
+            (2, Face::East | Face::West) => (face, 1),
+            (_, f) => (f, 0),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn cube_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, tex: &BlockTextures, ao: [f32; 4], top: u16, alpha: u8) {
-        let tint = if tex.tinted(f.face) { tex.tint } else { [255; 3] };
+    fn cube_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, info: &Info, tint: [u8; 4], ao: [f32; 4], top: u16, alpha: u8) {
+        let tex = &info.tex;
+        let (tface, rot) = Self::oriented(f.face, info.axis);
+        let color = if tex.tinted(tface) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
         let base = self.vertices.len() as u32;
-        let flags = u8::from(alpha < 255);
+        let mut flags = u8::from(alpha < 255);
+        if tex.overlay(tface) {
+            flags |= FLAG_OVERLAY;
+        }
         for (i, c) in f.corners.iter().enumerate() {
             let py = if c[1] == 1 { top } else { 0 };
-            let mut uv = UVS[i];
+            let mut uv = UVS[(i + rot) % 4];
             if top < 16 && matches!(f.face, Face::North | Face::South | Face::East | Face::West) && c[1] == 1 {
                 uv[1] = (16 - top) as u8;
             }
             self.vertices.push(Vertex {
                 pos: [(x * 16 + c[0] * 16) as u16, (y * 16) as u16 + py, (z * 16 + c[2] * 16) as u16],
-                layer: tex.layer(f.face),
+                layer: tex.layer(tface),
                 uv,
                 shade: (f.shade * ao[i] * 255.0) as u8,
                 flags,
-                color: [tint[0], tint[1], tint[2], alpha],
+                color: [color[0], color[1], color[2], alpha],
             });
         }
         // Flip the split diagonal so AO interpolates without a visible seam.
@@ -266,8 +345,8 @@ impl Builder {
         }
     }
 
-    fn cross(&mut self, x: i32, y: i32, z: i32, tex: &BlockTextures) {
-        let tint = if tex.tinted(Face::North) { tex.tint } else { [255; 3] };
+    fn cross(&mut self, x: i32, y: i32, z: i32, tex: &BlockTextures, tint: [u8; 4]) {
+        let tint = if tex.tinted(Face::North) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
         let layer = tex.layer(Face::North);
         let (bx, by, bz) = ((x * 16) as u16, (y * 16) as u16, (z * 16) as u16);
         // Two diagonal planes; each emitted with both windings.
@@ -317,7 +396,7 @@ mod tests {
         let stone = r.intern_name("minecraft:stone");
         let mut c = ChunkColumn::new(ChunkPos::new(0, 0), Dimension::Overworld);
         c.set_block(BlockPos::new(3, 5, 7), stone);
-        let m = mesh_section(&hood(c), 0, &r, &t).unwrap();
+        let m = mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap();
         assert_eq!(quads(&m), 6);
         assert_eq!(m.translucent_indices(), 0);
         // Fully lit: no neighbours, no AO.
@@ -333,8 +412,8 @@ mod tests {
         c.set_block(BlockPos::new(0, 15, 0), stone);
         c.set_block(BlockPos::new(0, 16, 0), stone);
         let h = hood(c);
-        assert_eq!(quads(&mesh_section(&h, 0, &r, &t).unwrap()), 5);
-        assert_eq!(quads(&mesh_section(&h, 1, &r, &t).unwrap()), 5);
+        assert_eq!(quads(&mesh_section(&h, 0, &r, &t, &BiomeTable::fallback()).unwrap()), 5);
+        assert_eq!(quads(&mesh_section(&h, 1, &r, &t, &BiomeTable::fallback()).unwrap()), 5);
     }
 
     #[test]
@@ -348,7 +427,7 @@ mod tests {
         b.set_block(BlockPos::new(16, 0, 0), stone);
         let mut h = hood(a);
         h.columns[1][2] = Some(Arc::new(b));
-        assert_eq!(quads(&mesh_section(&h, 0, &r, &t).unwrap()), 5);
+        assert_eq!(quads(&mesh_section(&h, 0, &r, &t, &BiomeTable::fallback()).unwrap()), 5);
     }
 
     #[test]
@@ -363,7 +442,7 @@ mod tests {
         c.set_block(BlockPos::new(1, 0, 0), water);
         c.set_block(BlockPos::new(5, 0, 5), stairs);
         c.set_block(BlockPos::new(8, 0, 8), grass);
-        let m = mesh_section(&hood(c), 0, &r, &t).unwrap();
+        let m = mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap();
         // Two water blocks: 10 faces (shared face removed), all translucent.
         assert_eq!(m.translucent_indices() as usize / 6, 10);
         // Grass: two planes, both windings = 4 quads; stairs: nothing.
@@ -384,7 +463,17 @@ mod tests {
             }
         }
         c.set_block(BlockPos::new(0, 1, 1), stone); // a wall next to the centre top
-        let m = mesh_section(&hood(c), 0, &r, &t).unwrap();
+        let m = mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap();
         assert!(m.vertices.iter().any(|v| v.shade < 255 && v.pos[1] == 16));
+    }
+
+    #[test]
+    fn sideways_logs_show_their_ends_on_the_axis_faces() {
+        assert_eq!(Builder::oriented(Face::Up, 0), (Face::Up, 0));
+        assert_eq!(Builder::oriented(Face::East, 1).0, Face::Up);
+        assert_eq!(Builder::oriented(Face::West, 1).0, Face::Up);
+        assert_eq!(Builder::oriented(Face::Up, 1).0, Face::North);
+        assert_eq!(Builder::oriented(Face::North, 2).0, Face::Up);
+        assert_eq!(Builder::oriented(Face::East, 2), (Face::East, 1));
     }
 }

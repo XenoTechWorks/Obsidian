@@ -1,22 +1,35 @@
 //! Asset import.
 //!
-//! Obsidian ships no Mojang assets. Everything here reads files from a
-//! resource pack the user points at: the `vanilla` pack of their own Bedrock
-//! installation, or of the Bedrock Dedicated Server (which has block
-//! definitions but no textures).
+//! Obsidian ships no Mojang assets. Everything here reads the game's own
+//! files from an installation the user owns (the Android version installed
+//! by MCPELauncher, an extracted package, or the Bedrock Dedicated Server,
+//! which has definitions but no textures), at run time:
+//!
+//! * [`Installation`] finds installations and detects their version;
+//! * [`PackStack`] layers the vanilla baseline pack with the per-release
+//!   delta packs up to that version, plus any user packs;
+//! * [`TextureSet`] resolves block textures, materials and tints;
+//! * [`biome`] computes biome colours from colormaps and biome definitions;
+//! * [`geometry`] parses entity/block geometry files.
 //!
 //! Packs store files either loose or inside `__brarchive` containers (see
 //! [`brarchive`]); [`ResourcePack`] hides the difference.
 
+pub mod biome;
 pub mod blocks_json;
 pub mod brarchive;
+pub mod geometry;
+pub mod install;
 pub mod json;
 pub mod pack;
+pub mod stack;
 pub mod terrain;
 pub mod texture;
 
-pub use pack::ResourcePack;
-pub use texture::{BlockTextures, Face, TextureArray, TextureSet};
+pub use install::{InstallKind, Installation};
+pub use pack::{Manifest, ResourcePack};
+pub use stack::PackStack;
+pub use texture::{BlockTextures, Face, Material, TextureArray, TextureSet, TintKind};
 
 use thiserror::Error;
 

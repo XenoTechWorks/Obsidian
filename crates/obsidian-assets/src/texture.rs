@@ -1,16 +1,22 @@
 //! Block textures as layers of one 2D array texture.
 //!
-//! [`TextureSet`] resolves a block name to six face layers. With a resource
-//! pack it follows `blocks.json` -> `terrain_texture.json` -> image file. A
-//! face it cannot resolve (or every face, without a pack) gets a generated
-//! "missing texture" checkerboard tinted per block name, so blocks stay
-//! distinguishable and nothing pretends to be the real art.
+//! [`TextureSet`] resolves a block name to six face layers by following the
+//! game's own data through a [`PackStack`]: merged `blocks.json` ->
+//! merged `terrain_texture.json` (with variant selection) -> image file
+//! (PNG or TGA, loose or archived). Each layer is analysed once: its alpha
+//! decides the block's [`Material`] (opaque, alpha-tested or blended), so
+//! transparency follows the actual art instead of a hand-written list.
+//!
+//! A face that cannot be resolved gets a generated "missing texture"
+//! checkerboard in a hue derived from the block name, and is counted in
+//! [`Stats`], so gaps are visible rather than hidden.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use crate::blocks_json::{BlocksJson, FaceKeys};
-use crate::terrain::TerrainTextures;
+use crate::stack::PackStack;
+use crate::terrain::{TerrainTextures, TextureRef};
 use crate::{ResourcePack, Result};
 
 /// Edge length of every layer.
@@ -41,14 +47,43 @@ impl Face {
     }
 }
 
-/// Per-face array layers, plus which faces take the biome colour.
+/// Which colour a tinted face takes. Biome-dependent kinds are resolved by
+/// the mesher from the biome at the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TintKind {
+    None,
+    Grass,
+    Foliage,
+    /// Birch leaves (`textures/colormap/birch.png`).
+    Birch,
+    /// Spruce leaves (`textures/colormap/evergreen.png`).
+    Evergreen,
+    Water,
+}
+
+/// How a block's pixels combine with what is behind them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Material {
+    Opaque,
+    /// Alpha-tested: pixels are fully on or off (leaves, flowers, glass).
+    Cutout,
+    /// Alpha-blended (ice, stained glass, water).
+    Blend,
+}
+
+/// Per-face array layers and how they are coloured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockTextures {
     pub layers: [u16; 6],
-    /// Bit per [`Face`]: multiply by the biome tint.
+    /// Bit per [`Face`]: multiply by the tint colour.
     pub tint_mask: u8,
-    /// RGB tint applied to masked faces.
-    pub tint: [u8; 3],
+    /// Bit per [`Face`]: the layer's alpha is an overlay mask; tint only
+    /// where alpha is low, and draw the face opaque.
+    pub overlay_mask: u8,
+    pub tint: TintKind,
+    pub material: Material,
+    /// True if any face fell back to a placeholder.
+    pub placeholder: bool,
 }
 
 impl BlockTextures {
@@ -58,6 +93,10 @@ impl BlockTextures {
 
     pub fn tinted(&self, face: Face) -> bool {
         self.tint_mask & (1 << face.index()) != 0
+    }
+
+    pub fn overlay(&self, face: Face) -> bool {
+        self.overlay_mask & (1 << face.index()) != 0
     }
 }
 
@@ -78,17 +117,41 @@ impl TextureArray {
     }
 }
 
+/// Alpha analysis of one layer.
+#[derive(Clone, Copy, Debug, Default)]
+struct LayerInfo {
+    /// Some pixels are (nearly) fully transparent.
+    transparent: bool,
+    /// Enough pixels are partially transparent to need blending.
+    translucent: bool,
+}
+
+fn analyse(layer: &[u8; LAYER_BYTES]) -> LayerInfo {
+    let mut clear = 0;
+    let mut partial = 0;
+    for px in layer.chunks_exact(4) {
+        match px[3] {
+            0..=15 => clear += 1,
+            16..=239 => partial += 1,
+            _ => {}
+        }
+    }
+    LayerInfo { transparent: clear > 0, translucent: partial > 4 }
+}
+
 struct PackData {
-    pack: ResourcePack,
+    stack: PackStack,
     blocks: BlocksJson,
     terrain: TerrainTextures,
 }
 
 struct State {
     array: TextureArray,
+    infos: Vec<LayerInfo>,
     /// Image path (or `missing:<name>`) -> layer.
     by_path: HashMap<String, u16>,
     by_block: HashMap<String, BlockTextures>,
+    unresolved: BTreeSet<String>,
     /// Bumped whenever a layer is added, so the renderer knows to re-upload.
     generation: u64,
     stats: Stats,
@@ -109,33 +172,38 @@ pub struct TextureSet {
 }
 
 impl TextureSet {
-    /// Texture set without a pack: every block gets a placeholder.
+    /// Texture set without assets: every block gets a placeholder.
     pub fn placeholders() -> Self {
         Self::with_pack_data(None)
     }
 
-    /// Texture set reading from a resource pack. A pack without
-    /// `textures/terrain_texture.json` (the dedicated server's) still works
-    /// but every face falls back to a placeholder.
+    /// Texture set reading a single pack folder.
     pub fn from_pack(pack: ResourcePack) -> Result<Self> {
-        let blocks = pack.read_json("blocks.json")?.map(|v| BlocksJson::from_value(&v)).unwrap_or_default();
-        let terrain = pack.read_json("textures/terrain_texture.json")?.map(|v| TerrainTextures::from_value(&v)).unwrap_or_default();
-        tracing::info!(
-            pack = %pack.root().display(),
-            blocks = blocks.blocks.len(),
-            textures = terrain.entries.len(),
-            "loaded resource pack definitions"
-        );
+        Self::from_stack(PackStack::new(vec![pack]))
+    }
+
+    /// Texture set reading a pack stack (see [`crate::Installation`]).
+    pub fn from_stack(stack: PackStack) -> Result<Self> {
+        let blocks = BlocksJson::from_map(&stack.merged_entries("blocks.json", None)?);
+        let terrain = TerrainTextures::from_map(&stack.merged_object("textures/terrain_texture.json", Some("texture_data"))?);
+        tracing::info!(blocks = blocks.blocks.len(), textures = terrain.entries.len(), "loaded block texture definitions");
         if terrain.entries.is_empty() {
-            tracing::warn!("pack has no terrain_texture.json (the dedicated server ships none); using placeholder textures");
+            tracing::warn!("no terrain_texture.json in the pack stack (the dedicated server ships none); using placeholder textures");
         }
-        Ok(Self::with_pack_data(Some(PackData { pack, blocks, terrain })))
+        Ok(Self::with_pack_data(Some(PackData { stack, blocks, terrain })))
     }
 
     fn with_pack_data(pack: Option<PackData>) -> Self {
-        let mut state = State { array: TextureArray::default(), by_path: HashMap::new(), by_block: HashMap::new(), generation: 0, stats: Stats::default() };
-        // Layer 0: generic missing texture.
-        state.array.layers.push(missing_texture("obsidian:missing"));
+        let mut state = State {
+            array: TextureArray::default(),
+            infos: Vec::new(),
+            by_path: HashMap::new(),
+            by_block: HashMap::new(),
+            unresolved: BTreeSet::new(),
+            generation: 0,
+            stats: Stats::default(),
+        };
+        push_layer(&mut state, missing_texture("obsidian:missing"));
         state.by_path.insert("missing:obsidian:missing".into(), 0);
         Self { pack, state: Mutex::new(state) }
     }
@@ -144,8 +212,20 @@ impl TextureSet {
         self.pack.as_ref().is_some_and(|p| !p.terrain.entries.is_empty())
     }
 
+    /// Short names defined in the merged `blocks.json`.
+    pub fn defined_blocks(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.pack.as_ref().map(|p| p.blocks.blocks.keys().cloned().collect()).unwrap_or_default();
+        v.sort();
+        v
+    }
+
     pub fn stats(&self) -> Stats {
         self.state.lock().unwrap().stats
+    }
+
+    /// Block names that could not be fully resolved so far.
+    pub fn unresolved(&self) -> Vec<String> {
+        self.state.lock().unwrap().unresolved.iter().cloned().collect()
     }
 
     /// Current layer count and generation (changes when layers are added).
@@ -159,37 +239,52 @@ impl TextureSet {
         self.state.lock().unwrap().array.clone()
     }
 
+    /// Reads any image from the pack stack (`textures/colormap/grass`, ...)
+    /// without adding it to the array. Tries `.png` then `.tga`.
+    pub fn read_image(&self, path: &str) -> Option<image::RgbaImage> {
+        read_image(&self.pack.as_ref()?.stack, path)
+    }
+
     /// Textures for a block, by namespaced name (`minecraft:stone`).
     pub fn block(&self, name: &str) -> BlockTextures {
         if let Some(t) = self.state.lock().unwrap().by_block.get(name) {
             return *t;
         }
         let short = name.strip_prefix("minecraft:").unwrap_or(name);
-        let resolved = self.pack.as_ref().and_then(|p| {
-            let (keys, variant) = match p.blocks.blocks.get(short) {
-                Some(k) => (k, 0),
-                None => {
-                    let (legacy, variant) = legacy_alias(short)?;
-                    (p.blocks.blocks.get(legacy)?, variant)
-                }
-            };
-            Some((keys.clone(), variant))
+        let resolved: Option<(FaceKeys, usize)> = self.pack.as_ref().and_then(|p| {
+            if let Some(k) = p.blocks.blocks.get(short) {
+                return Some((k.clone(), 0));
+            }
+            let (legacy, variant) = legacy_alias(short)?;
+            Some((p.blocks.blocks.get(legacy)?.clone(), variant))
         });
 
         let mut state = self.state.lock().unwrap();
         let mut layers = [0u16; 6];
         let mut placeholder = None;
         let mut real_mask = 0u8;
+        let mut overlay_mask = 0u8;
+        let mut material = Material::Opaque;
         for face in Face::ALL {
-            let path = resolved.as_ref().and_then(|(keys, variant)| {
-                let key = face_key(keys, face);
-                self.pack.as_ref()?.terrain.path(key, *variant).map(str::to_string)
-            });
-            let layer = path.and_then(|p| self.image_layer(&mut state, &p));
+            let tex: Option<TextureRef> = resolved.as_ref().and_then(|(keys, variant)| self.pack.as_ref()?.terrain.get(face_key(keys, face), *variant).cloned());
+            let layer = tex.as_ref().and_then(|t| self.image_layer(&mut state, &t.path, t.overlay_color.is_some()));
             layers[face.index()] = match layer {
                 Some(l) => {
                     real_mask |= 1 << face.index();
                     state.stats.textured_faces += 1;
+                    if tex.as_ref().is_some_and(|t| t.overlay_color.is_some()) {
+                        overlay_mask |= 1 << face.index();
+                    } else {
+                        let info = state.infos[l as usize];
+                        let m = if info.translucent {
+                            Material::Blend
+                        } else if info.transparent {
+                            Material::Cutout
+                        } else {
+                            Material::Opaque
+                        };
+                        material = material.max(m);
+                    }
                     l
                 }
                 None => {
@@ -198,43 +293,31 @@ impl TextureSet {
                 }
             };
         }
-        // Only real textures are tinted; placeholders already carry a colour.
-        let (tint_mask, tint) = default_tint(short);
-        let tint_mask = tint_mask & real_mask;
-        let t = BlockTextures { layers, tint_mask, tint };
+        if placeholder.is_some() {
+            state.unresolved.insert(name.to_string());
+            tracing::debug!(block = name, "no texture in the pack stack; using a placeholder");
+        }
+        // Placeholders already carry a colour, so only real faces are tinted.
+        let (tint, tint_faces) = tint_of(short);
+        let t = BlockTextures {
+            layers,
+            tint_mask: tint_faces & real_mask,
+            overlay_mask: overlay_mask & tint_faces,
+            tint,
+            material,
+            placeholder: placeholder.is_some(),
+        };
         state.stats.blocks += 1;
         state.by_block.insert(name.to_string(), t);
         t
     }
 
-    fn image_layer(&self, state: &mut State, path: &str) -> Option<u16> {
-        if let Some(&l) = state.by_path.get(path) {
+    fn image_layer(&self, state: &mut State, path: &str, overlay: bool) -> Option<u16> {
+        let key = if overlay { format!("overlay:{path}") } else { path.to_string() };
+        if let Some(&l) = state.by_path.get(&key) {
             return Some(l);
         }
-        let pack = &self.pack.as_ref()?.pack;
-        let mut found = None;
-        for ext in ["png", "tga"] {
-            match pack.read(&format!("{path}.{ext}")) {
-                Ok(Some(bytes)) => {
-                    found = Some((bytes, ext));
-                    break;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!("{e}");
-                    return None;
-                }
-            }
-        }
-        let (bytes, ext) = found?;
-        let format = if ext == "png" { image::ImageFormat::Png } else { image::ImageFormat::Tga };
-        let img = match image::load_from_memory_with_format(&bytes, format) {
-            Ok(i) => i.into_rgba8(),
-            Err(e) => {
-                tracing::warn!(path, "cannot decode texture: {e}");
-                return None;
-            }
-        };
+        let img = read_image(&self.pack.as_ref()?.stack, path)?;
         // Animated textures are vertical strips of square frames: use frame 0.
         let w = img.width();
         let frame = image::imageops::crop_imm(&img, 0, 0, w, w.min(img.height())).to_image();
@@ -245,14 +328,87 @@ impl TextureSet {
         };
         let mut layer = [0u8; LAYER_BYTES];
         layer.copy_from_slice(frame.as_raw());
+        // An overlay's clear pixels are visible (the dirt under grass);
+        // elsewhere their colour only leaks into mip levels, so fill it in.
+        if !overlay {
+            bleed_transparent(&mut layer);
+        }
         let l = push_layer(state, layer);
-        state.by_path.insert(path.to_string(), l);
+        state.by_path.insert(key, l);
         Some(l)
+    }
+}
+
+fn read_image(stack: &PackStack, path: &str) -> Option<image::RgbaImage> {
+    for (ext, format) in [("png", image::ImageFormat::Png), ("tga", image::ImageFormat::Tga)] {
+        match stack.read(&format!("{path}.{ext}")) {
+            Ok(Some(bytes)) => {
+                return match image::load_from_memory_with_format(&bytes, format) {
+                    Ok(i) => Some(i.into_rgba8()),
+                    Err(e) => {
+                        tracing::warn!(path, "cannot decode texture: {e}");
+                        None
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("{e}");
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Gives fully transparent pixels the colour of nearby opaque ones (or the
+/// average opaque colour), so filtered mip levels do not fade toward
+/// whatever RGB the image stored under alpha 0. Alpha is unchanged.
+fn bleed_transparent(layer: &mut [u8; LAYER_BYTES]) {
+    let n = TEXTURE_SIZE as i32;
+    let opaque = |l: &[u8; LAYER_BYTES], i: usize| l[i * 4 + 3] >= 16;
+    let (mut sum, mut count) = ([0u32; 3], 0u32);
+    for i in 0..(n * n) as usize {
+        if opaque(layer, i) {
+            for c in 0..3 {
+                sum[c] += u32::from(layer[i * 4 + c]);
+            }
+            count += 1;
+        }
+    }
+    if count == 0 || count == (n * n) as u32 {
+        return;
+    }
+    let avg = sum.map(|s| (s / count) as u8);
+    let src = *layer;
+    for y in 0..n {
+        for x in 0..n {
+            let i = (y * n + x) as usize;
+            if opaque(&src, i) {
+                continue;
+            }
+            let (mut s, mut k) = ([0u32; 3], 0u32);
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if (0..n).contains(&nx) && (0..n).contains(&ny) {
+                    let j = (ny * n + nx) as usize;
+                    if opaque(&src, j) {
+                        for c in 0..3 {
+                            s[c] += u32::from(src[j * 4 + c]);
+                        }
+                        k += 1;
+                    }
+                }
+            }
+            let rgb = if k > 0 { s.map(|v| (v / k) as u8) } else { avg };
+            layer[i * 4..i * 4 + 3].copy_from_slice(&rgb);
+        }
     }
 }
 
 fn push_layer(state: &mut State, layer: [u8; LAYER_BYTES]) -> u16 {
     let l = u16::try_from(state.array.layers.len()).expect("more than 65535 texture layers");
+    state.infos.push(analyse(&layer));
     state.array.layers.push(layer);
     state.generation += 1;
     l
@@ -323,27 +479,29 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
     [((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8]
 }
 
-/// Biome tint for blocks whose textures are greyscale. Biomes are not loaded
-/// yet, so this uses Bedrock's plains colours for every location.
-fn default_tint(short: &str) -> (u8, [u8; 3]) {
+/// Which blocks take a biome colour, and on which faces. Bedrock decides
+/// this in engine code (no pack file says "tint this block"), so Obsidian
+/// keeps its own list; the colours themselves come from the game's colormaps
+/// and biome definitions.
+fn tint_of(short: &str) -> (TintKind, u8) {
     const ALL: u8 = 0b11_1111;
-    const GRASS: [u8; 3] = [0x91, 0xbd, 0x59];
-    const FOLIAGE: [u8; 3] = [0x77, 0xab, 0x2f];
-    const WATER: [u8; 3] = [0x44, 0xaf, 0xf5];
+    const SIDES: u8 = 0b11_1100;
     match short {
-        "grass_block" | "grass" => (1 << Face::Up.index(), GRASS),
-        "short_grass" | "tall_grass" | "tallgrass" | "fern" | "large_fern" | "double_plant" => (ALL, GRASS),
-        "water" | "flowing_water" => (ALL, WATER),
-        "vine" => (ALL, FOLIAGE),
-        s if s.ends_with("leaves") && !matches!(s, "cherry_leaves" | "azalea_leaves" | "azalea_leaves_flowered" | "pale_oak_leaves" | "spruce_leaves" | "birch_leaves") => (ALL, FOLIAGE),
-        "spruce_leaves" => (ALL, [0x61, 0x99, 0x61]),
-        "birch_leaves" => (ALL, [0x80, 0xa7, 0x55]),
-        _ => (0, [255; 3]),
+        // Top fully tinted; sides carry an overlay mask (see `overlay_mask`).
+        "grass_block" | "grass" => (TintKind::Grass, (1 << Face::Up.index()) | SIDES),
+        "short_grass" | "tall_grass" | "tallgrass" | "fern" | "large_fern" | "double_plant" | "reeds" | "sugar_cane" => (TintKind::Grass, ALL),
+        "water" | "flowing_water" => (TintKind::Water, ALL),
+        "vine" | "oak_leaves" | "jungle_leaves" | "acacia_leaves" | "dark_oak_leaves" | "mangrove_leaves" | "leaves" | "leaves2" => (TintKind::Foliage, ALL),
+        "birch_leaves" => (TintKind::Birch, ALL),
+        "spruce_leaves" => (TintKind::Evergreen, ALL),
+        _ => (TintKind::None, 0),
     }
 }
 
-/// Modern identifiers whose `blocks.json` entry still uses the pre-flattening
-/// name, with the variant index into `terrain_texture.json` arrays.
+/// Modern identifiers that no `blocks.json` in the stack defines, mapped to
+/// the legacy entry the game uses for them (with the variant index into
+/// `terrain_texture.json` arrays). Checked only after an exact lookup fails,
+/// so newer packs that add the modern name take precedence automatically.
 fn legacy_alias(short: &str) -> Option<(&'static str, usize)> {
     const WOOD4: [&str; 4] = ["oak", "spruce", "birch", "jungle"];
     const WOOD6: [&str; 6] = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak"];
@@ -355,17 +513,14 @@ fn legacy_alias(short: &str) -> Option<(&'static str, usize)> {
         "poppy", "blue_orchid", "allium", "azure_bluet", "red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "oxeye_daisy", "cornflower", "lily_of_the_valley",
     ];
     let idx = |list: &[&str], s: &str| list.iter().position(|w| *w == s);
-    if short == "grass_block" {
-        return Some(("grass", 0));
-    }
-    if short == "short_grass" {
-        return Some(("tallgrass", 0));
-    }
-    if short == "dandelion" {
-        return Some(("yellow_flower", 0));
-    }
-    if short == "red_sand" {
-        return Some(("sand", 1));
+    match short {
+        "grass_block" => return Some(("grass", 0)),
+        "short_grass" => return Some(("tallgrass", 0)),
+        "dandelion" => return Some(("yellow_flower", 0)),
+        "red_sand" => return Some(("sand", 1)),
+        // Renamed in 1.21.110 when copper chains were added.
+        "iron_chain" => return Some(("chain", 0)),
+        _ => {}
     }
     if let Some(i) = idx(&STONE[1..], short) {
         return Some(("stone", i + 1));
@@ -410,6 +565,7 @@ mod tests {
         assert!(a.layers.iter().all(|&l| l == a.layers[0]));
         assert_eq!(t.snapshot().layers.len(), 3);
         assert_eq!(a.tint_mask, 0, "placeholders are not tinted");
+        assert!(a.placeholder);
     }
 
     #[test]
@@ -421,43 +577,51 @@ mod tests {
         assert_eq!(legacy_alias("cherry_log"), None);
     }
 
+    fn write_png(path: &std::path::Path, w: u32, h: u32, px: [u8; 4]) {
+        image::RgbaImage::from_pixel(w, h, image::Rgba(px)).save(path).unwrap();
+    }
+
     #[test]
     fn resolves_through_a_pack_on_disk() {
         let dir = std::env::temp_dir().join(format!("obsidian-assets-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("textures/blocks")).unwrap();
         std::fs::write(dir.join("manifest.json"), "{}").unwrap();
-        std::fs::write(dir.join("blocks.json"), r#"{"grass": {"textures": {"up": "grass_top", "down": "dirt", "side": "grass_side"}}, // comment
-            }"#).unwrap();
-        std::fs::write(dir.join("textures/terrain_texture.json"), r#"{"texture_data": {
+        std::fs::write(
+            dir.join("blocks.json"),
+            r#"{"grass": {"textures": {"up": "grass_top", "down": "dirt", "side": "grass_side"}}, // comment
+            "glass": {"textures": "glass"}, "ice": {"textures": "ice"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("textures/terrain_texture.json"),
+            r##"{"texture_data": {
             "grass_top": {"textures": "textures/blocks/grass_top"},
-            "grass_side": {"textures": "textures/blocks/grass_side"}}}"#).unwrap();
-        let red = image::RgbaImage::from_pixel(16, 32, image::Rgba([200, 10, 10, 255]));
-        red.save(dir.join("textures/blocks/grass_top.png")).unwrap();
-        let blue = image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 10, 200, 255]));
-        blue.save(dir.join("textures/blocks/grass_side.png")).unwrap();
+            "grass_side": {"textures": [{"path": "textures/blocks/grass_side", "overlay_color": "#79c05a"}]},
+            "glass": {"textures": "textures/blocks/glass"},
+            "ice": {"textures": "textures/blocks/ice"}}}"##,
+        )
+        .unwrap();
+        write_png(&dir.join("textures/blocks/grass_top.png"), 16, 32, [200, 10, 10, 255]);
+        write_png(&dir.join("textures/blocks/grass_side.png"), 32, 32, [10, 10, 200, 0]);
+        let mut glass = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 255, 255, 0]));
+        glass.put_pixel(0, 0, image::Rgba([255, 255, 255, 255]));
+        glass.save(dir.join("textures/blocks/glass.png")).unwrap();
+        write_png(&dir.join("textures/blocks/ice.png"), 16, 16, [150, 150, 255, 160]);
 
         let set = TextureSet::from_pack(ResourcePack::open(&dir).unwrap()).unwrap();
         let t = set.block("minecraft:grass_block");
         let arr = set.snapshot();
         assert_eq!(&arr.layers[t.layer(Face::Up) as usize][0..4], &[200, 10, 10, 255]);
-        assert_eq!(&arr.layers[t.layer(Face::North) as usize][0..4], &[10, 10, 200, 255]);
-        // "dirt" has no terrain entry -> placeholder for the bottom face.
-        assert_ne!(t.layer(Face::Down), t.layer(Face::Up));
-        assert!(t.tinted(Face::Up) && !t.tinted(Face::North));
-        assert_eq!(set.stats().placeholder_faces, 1);
+        assert_eq!(&arr.layers[t.layer(Face::North) as usize][0..4], &[10, 10, 200, 0], "overlay keeps colour under alpha 0");
+        let g = set.block("minecraft:glass");
+        assert_eq!(&set.snapshot().layers[g.layer(Face::Up) as usize][4..8], &[255, 255, 255, 0], "bled from the opaque pixel, alpha kept");
+        assert_ne!(t.layer(Face::Down), t.layer(Face::Up), "dirt is unresolved -> placeholder");
+        assert!(t.tinted(Face::Up) && t.overlay(Face::North) && !t.overlay(Face::Up));
+        assert_eq!(t.material, Material::Opaque, "overlay alpha does not make grass transparent");
+        assert_eq!(set.block("minecraft:glass").material, Material::Cutout);
+        assert_eq!(set.block("minecraft:ice").material, Material::Blend);
+        assert_eq!(set.unresolved(), ["minecraft:grass_block"]);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Opens the dedicated server's vanilla pack (definitions, no images).
-    #[test]
-    fn opens_dedicated_server_pack_if_available() {
-        let Ok(dir) = std::env::var("OBSIDIAN_TEST_BDS") else { return };
-        let path = ResourcePack::find_vanilla(dir).expect("vanilla pack");
-        let pack = ResourcePack::open(&path).unwrap();
-        assert!(pack.read("texts/languages.json").unwrap().is_some(), "archived file");
-        let set = TextureSet::from_pack(pack).unwrap();
-        assert!(!set.has_pack_textures());
-        let _ = set.block("minecraft:stone");
     }
 }

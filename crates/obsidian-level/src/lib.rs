@@ -11,11 +11,12 @@
 //!
 //! Implemented: `level.dat` fields, chunk discovery, and block data from
 //! `SubChunkPrefix` records in formats 1, 8 and 9 (every world saved since
-//! 1.2.13). Not implemented yet: legacy pre-1.2.13 terrain (formats 0, 2-7 and
-//! `LegacyTerrain`), biomes (`Data3D`), block entities, entities, block-state
+//! 1.2.13), and biomes from `Data3D`. Not implemented yet: legacy pre-1.2.13
+//! terrain (formats 0, 2-7 and `LegacyTerrain`), pre-1.18 `Data2D` biomes, block entities, entities, block-state
 //! upgrading for worlds saved by older versions, and writing.
 
 mod chunk_key;
+mod data3d;
 mod level_dat;
 mod subchunk;
 
@@ -26,6 +27,7 @@ use obsidian_world::{BlockRegistry, ChunkColumn};
 use thiserror::Error;
 
 pub use chunk_key::{ChunkKey, tag};
+pub use data3d::{Data3D, decode_data3d};
 pub use level_dat::LevelDat;
 pub use subchunk::decode_subchunk;
 
@@ -108,6 +110,17 @@ impl World {
                 .map_err(|reason| Error::SubChunk { pos, y, reason })?;
             column.set_subchunk(y, Some(sub));
         }
+        if let Some(value) = self.db.get(&ChunkKey::new(pos, dimension, tag::DATA_3D).encode())? {
+            match decode_data3d(&value, dimension.subchunk_count()) {
+                Ok(d) => {
+                    for (i, b) in d.biomes.into_iter().enumerate() {
+                        column.set_biomes(min + i as i8, b);
+                    }
+                }
+                // Blocks are still usable without biomes.
+                Err(reason) => tracing::warn!(?pos, "cannot decode biomes: {reason}"),
+            }
+        }
         Ok(Some(column))
     }
 }
@@ -126,10 +139,18 @@ mod tests {
         let positions = world.chunk_positions(Dimension::Overworld).unwrap();
         assert!(!positions.is_empty());
         let mut subchunks = 0;
+        let mut biomes = std::collections::BTreeSet::new();
         for pos in &positions {
             let col = world.load_column(*pos, Dimension::Overworld, &registry).unwrap().unwrap();
             subchunks += col.subchunks().count();
+            for y in -4..20 {
+                if let Some(b) = col.biomes(y) {
+                    biomes.extend(b.palette().iter().copied());
+                }
+            }
         }
+        eprintln!("biome ids present: {biomes:?}");
+        assert!(!biomes.is_empty(), "no biome data decoded");
         eprintln!(
             "{}: {} columns, {} sub-chunks, {} distinct block states",
             world.level().level_name,

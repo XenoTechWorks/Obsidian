@@ -20,12 +20,13 @@ pub const fn word_count(bits: u8) -> usize {
     VOLUME.div_ceil(per_word)
 }
 
-/// 4096 block slots packed as palette indices.
+/// 4096 slots packed as palette indices. `T` is [`BlockId`] for blocks and
+/// `u32` biome ids for biome storages, which use the same layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PalettedStorage {
+pub struct PalettedStorage<T = BlockId> {
     bits: u8,
     words: Box<[u32]>,
-    palette: Vec<BlockId>,
+    palette: Vec<T>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,14 +37,14 @@ pub enum FromRawError {
     EmptyPalette,
 }
 
-impl PalettedStorage {
+impl<T: Copy + PartialEq> PalettedStorage<T> {
     /// A storage filled with one block.
-    pub fn uniform(block: BlockId) -> Self {
+    pub fn uniform(block: T) -> Self {
         Self { bits: 0, words: Box::new([]), palette: vec![block] }
     }
 
     /// Builds a storage from decoded Bedrock data, validating every index.
-    pub fn from_raw(bits: u8, words: Vec<u32>, palette: Vec<BlockId>) -> Result<Self, FromRawError> {
+    pub fn from_raw(bits: u8, words: Vec<u32>, palette: Vec<T>) -> Result<Self, FromRawError> {
         if !VALID_BITS.contains(&bits) {
             return Err(FromRawError::BadBitWidth(bits));
         }
@@ -69,7 +70,7 @@ impl PalettedStorage {
         self.bits
     }
 
-    pub fn palette(&self) -> &[BlockId] {
+    pub fn palette(&self) -> &[T] {
         &self.palette
     }
 
@@ -103,16 +104,16 @@ impl PalettedStorage {
 
     /// Block at a Bedrock-order index (`x << 8 | z << 4 | y`).
     #[inline]
-    pub fn get_index(&self, i: usize) -> BlockId {
+    pub fn get_index(&self, i: usize) -> T {
         self.palette[self.index_at(i) as usize]
     }
 
     #[inline]
-    pub fn get(&self, pos: LocalPos) -> BlockId {
+    pub fn get(&self, pos: LocalPos) -> T {
         self.get_index(pos.index())
     }
 
-    pub fn set(&mut self, pos: LocalPos, block: BlockId) {
+    pub fn set(&mut self, pos: LocalPos, block: T) {
         let i = pos.index();
         let index = match self.palette.iter().position(|&b| b == block) {
             Some(_) if self.bits == 0 => return,
@@ -163,7 +164,7 @@ impl PalettedStorage {
     }
 
     /// True if every slot holds `block`.
-    pub fn is_all(&self, block: BlockId) -> bool {
+    pub fn is_all(&self, block: T) -> bool {
         if self.bits == 0 {
             return self.palette[0] == block;
         }
