@@ -38,7 +38,7 @@ impl Builder {
         for (c, t) in p.iter().zip(uv) {
             let x = (c.x * 16.0).round().clamp(0.0, 65535.0) as u16;
             let y = (c.y * 16.0).round().clamp(0.0, 65535.0) as u16;
-            self.mesh.vertices.push(Vertex { pos: [x, y, 0], layer, uv: t, shade, flags: 1, color });
+            self.mesh.vertices.push(Vertex { pos: [x, y, 0], layer, uv: t, ao: shade, flags: 1, color, light: [255, 0], normal: 0, pad: 0 });
         }
         // Clockwise on a y-down screen is counter-clockwise for the pipeline's
         // front-face test once the projection maps y down; wind accordingly.

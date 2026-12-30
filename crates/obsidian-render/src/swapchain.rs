@@ -1,12 +1,9 @@
-//! Swapchain and depth buffer.
+//! Swapchain.
 
 use ash::vk;
 
-use crate::context::Context;
-use crate::resources::Image;
 use crate::Result;
-
-pub const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+use crate::context::Context;
 
 pub struct Swapchain {
     pub swapchain: vk::SwapchainKHR,
@@ -18,7 +15,6 @@ pub struct Swapchain {
     /// One per image, because presentation may hold a semaphore until that
     /// image is acquired again.
     pub render_finished: Vec<vk::Semaphore>,
-    pub depth: Image,
     pub supports_capture: bool,
 }
 
@@ -87,19 +83,8 @@ impl Swapchain {
             views.push(unsafe { ctx.device.create_image_view(&vi, None)? });
             render_finished.push(unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? });
         }
-        let depth_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(DEPTH_FORMAT)
-            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        let depth = Image::new(ctx, &depth_info, vk::ImageViewType::TYPE_2D, vk::ImageAspectFlags::DEPTH, "depth")?;
         tracing::info!(width = extent.width, height = extent.height, ?present_mode, format = ?format.format, images = images.len(), "swapchain created");
-        Ok(Self { swapchain, format: format.format, extent, images, views, render_finished, depth, supports_capture })
+        Ok(Self { swapchain, format: format.format, extent, images, views, render_finished, supports_capture })
     }
 
     pub fn destroy(self, ctx: &Context) {
@@ -113,6 +98,5 @@ impl Swapchain {
             }
             ctx.swapchain_fn.destroy_swapchain(self.swapchain, None);
         }
-        self.depth.destroy(ctx);
     }
 }

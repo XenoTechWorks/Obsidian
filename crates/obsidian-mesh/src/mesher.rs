@@ -7,6 +7,7 @@ use obsidian_world::shape::{self, Aabb};
 use obsidian_world::{BlockId, BlockRegistry, BlockShape, ChunkColumn, StateValue};
 
 use crate::light::{self, LightVolume, O, R, idx};
+use crate::vertex::NORMAL_PLANT;
 use crate::{SectionMesh, Vertex};
 
 /// A column and its eight neighbours. A missing neighbour is treated as air,
@@ -84,6 +85,12 @@ fn gather(n: &Neighborhood, section_y: i8) -> Region {
 /// Bit in [`Vertex::flags`]: the layer's alpha is an overlay mask; the
 /// shader tints only where alpha is set and draws the face opaque.
 pub const FLAG_OVERLAY: u8 = 1 << 1;
+/// Foliage that sways in the wind (leaves, plants).
+pub const FLAG_WAVE: u8 = 1 << 2;
+pub const FLAG_WATER: u8 = 1 << 3;
+pub const FLAG_LAVA: u8 = 1 << 4;
+/// The block emits light: drawn at full brightness and feeds bloom.
+pub const FLAG_EMISSIVE: u8 = 1 << 5;
 
 #[derive(Clone)]
 struct Info {
@@ -101,6 +108,26 @@ struct Info {
     opacity: u8,
     emit: u8,
     boxes: Vec<Aabb>,
+}
+
+impl Info {
+    /// Material bits the shader uses: swaying foliage, water, lava, glow.
+    fn material_flags(&self) -> u8 {
+        let mut f = 0;
+        let leafy = matches!(self.tex.tint, TintKind::Foliage | TintKind::Birch | TintKind::Evergreen | TintKind::DryFoliage);
+        if self.shape == BlockShape::CutoutCube && leafy {
+            f |= FLAG_WAVE;
+        }
+        match self.liquid_family {
+            1 => f |= FLAG_WATER,
+            2 => f |= FLAG_LAVA | FLAG_EMISSIVE,
+            _ => {}
+        }
+        if self.emit > 0 {
+            f |= FLAG_EMISSIVE;
+        }
+        f
+    }
 }
 
 fn air_info() -> Info {
@@ -211,16 +238,17 @@ struct FaceDef {
     /// Corner positions (in block units, 0 or 1) in counter-clockwise order
     /// seen from outside, starting top-left of the texture.
     corners: [[i32; 3]; 4],
-    shade: f32,
+    /// Normal index stored in the vertex.
+    index: u8,
 }
 
 const FACES: [FaceDef; 6] = [
-    FaceDef { face: Face::Up, normal: [0, 1, 0], corners: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]], shade: 1.0 },
-    FaceDef { face: Face::Down, normal: [0, -1, 0], corners: [[0, 0, 1], [0, 0, 0], [1, 0, 0], [1, 0, 1]], shade: 0.5 },
-    FaceDef { face: Face::North, normal: [0, 0, -1], corners: [[1, 1, 0], [1, 0, 0], [0, 0, 0], [0, 1, 0]], shade: 0.8 },
-    FaceDef { face: Face::South, normal: [0, 0, 1], corners: [[0, 1, 1], [0, 0, 1], [1, 0, 1], [1, 1, 1]], shade: 0.8 },
-    FaceDef { face: Face::East, normal: [1, 0, 0], corners: [[1, 1, 1], [1, 0, 1], [1, 0, 0], [1, 1, 0]], shade: 0.6 },
-    FaceDef { face: Face::West, normal: [-1, 0, 0], corners: [[0, 1, 0], [0, 0, 0], [0, 0, 1], [0, 1, 1]], shade: 0.6 },
+    FaceDef { face: Face::Up, normal: [0, 1, 0], corners: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]], index: 0 },
+    FaceDef { face: Face::Down, normal: [0, -1, 0], corners: [[0, 0, 1], [0, 0, 0], [1, 0, 0], [1, 0, 1]], index: 1 },
+    FaceDef { face: Face::North, normal: [0, 0, -1], corners: [[1, 1, 0], [1, 0, 0], [0, 0, 0], [0, 1, 0]], index: 2 },
+    FaceDef { face: Face::South, normal: [0, 0, 1], corners: [[0, 1, 1], [0, 0, 1], [1, 0, 1], [1, 1, 1]], index: 3 },
+    FaceDef { face: Face::East, normal: [1, 0, 0], corners: [[1, 1, 1], [1, 0, 1], [1, 0, 0], [1, 1, 0]], index: 4 },
+    FaceDef { face: Face::West, normal: [-1, 0, 0], corners: [[0, 1, 0], [0, 0, 0], [0, 0, 1], [0, 1, 1]], index: 5 },
 ];
 
 /// Texture coordinates for corners in the order above.
@@ -241,8 +269,18 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn light_at(&self, x: i32, y: i32, z: i32) -> u8 {
-        self.light.at(ridx(x, y, z))
+
+    /// (sky, block) light levels at a region cell.
+    fn lights(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        let i = ridx(x, y, z);
+        (self.light.sky[i], self.light.block[i])
+    }
+
+    /// Brighter of two cells, per channel.
+    fn lights_max(&self, a: (i32, i32, i32), b: (i32, i32, i32)) -> [u8; 2] {
+        let (s1, b1) = self.lights(a.0, a.1, a.2);
+        let (s2, b2) = self.lights(b.0, b.1, b.2);
+        [s1.max(s2) * 17, b1.max(b2) * 17]
     }
 
     /// Biome tint averaged over the blend radius.
@@ -311,8 +349,8 @@ pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, t
                 match info.shape {
                     BlockShape::Air | BlockShape::Unsupported => {}
                     BlockShape::Cross => {
-                        let shade = light::brightness(ctx.light_at(x, y, z)) * 0.9;
-                        opaque.cross(x, y, z, &info.tex, tint, shade);
+                        let (sl, bl) = ctx.lights(x, y, z);
+                        opaque.cross(x, y, z, &info, tint, [sl * 17, bl * 17]);
                     }
                     BlockShape::Cube | BlockShape::CutoutCube | BlockShape::TranslucentCube => {
                         for f in &FACES {
@@ -340,9 +378,9 @@ pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, t
                             if ninfo.occludes || ninfo.liquid_family == info.liquid_family {
                                 continue;
                             }
-                            let l = if info.liquid_family == 2 { 15 } else { ctx.light_at(x + nx, y + ny, z + nz).max(ctx.light_at(x, y, z)) };
-                            let s = f.shade * light::brightness(l);
-                            target.cube_face(x, y, z, f, &info, tint, [s; 4], top, alpha);
+                            let l = ctx.lights_max((x + nx, y + ny, z + nz), (x, y, z));
+                            let c = Corner { ao: 1.0, sky: f32::from(l[0]), block: f32::from(l[1]) };
+                            target.cube_face(x, y, z, f, &info, tint, [c; 4], top, alpha);
                         }
                     }
                     BlockShape::Boxes | BlockShape::Fence | BlockShape::Wall | BlockShape::Pane => {
@@ -413,11 +451,20 @@ fn sky_entering(n: &Neighborhood, section_y: i8, cache: &mut Cache<'_>) -> Vec<u
     out
 }
 
-/// Per-corner shade for a cube face: face direction x ambient occlusion x
-/// smooth light (the average of the four cells touching the corner in front
-/// of the face, ignoring opaque ones).
-fn corner_shade(ctx: &Ctx<'_>, cache: &mut Cache<'_>, x: i32, y: i32, z: i32, f: &FaceDef) -> [f32; 4] {
-    let mut out = [1.0; 4];
+/// Lighting at one corner of a face: ambient occlusion and smooth sky and
+/// block light (0..=255).
+#[derive(Clone, Copy, Debug)]
+struct Corner {
+    ao: f32,
+    sky: f32,
+    block: f32,
+}
+
+/// Per-corner lighting for a cube face: ambient occlusion and smooth light
+/// (the average of the four cells touching the corner in front of the face,
+/// ignoring opaque ones), sky and block light separately.
+fn corner_shade(ctx: &Ctx<'_>, cache: &mut Cache<'_>, x: i32, y: i32, z: i32, f: &FaceDef) -> [Corner; 4] {
+    let mut out = [Corner { ao: 1.0, sky: 255.0, block: 0.0 }; 4];
     let [nx, ny, nz] = f.normal;
     let (fx, fy, fz) = (x + nx, y + ny, z + nz);
     for (i, c) in f.corners.iter().enumerate() {
@@ -431,28 +478,29 @@ fn corner_shade(ctx: &Ctx<'_>, cache: &mut Cache<'_>, x: i32, y: i32, z: i32, f:
         }
         let diag = [steps[0][0] + steps[1][0], steps[0][1] + steps[1][1], steps[0][2] + steps[1][2]];
         let mut solid = [false; 3];
-        let mut sum = u32::from(ctx.light_at(fx, fy, fz));
+        let (s0, b0) = ctx.lights(fx, fy, fz);
+        let (mut ssum, mut bsum) = (u32::from(s0), u32::from(b0));
         let mut cnt = 1;
         for (j, d) in [steps[0], steps[1], diag].iter().enumerate() {
             let (px, py, pz) = (fx + d[0], fy + d[1], fz + d[2]);
             solid[j] = cache.info(ctx.region.get(px, py, pz)).occludes;
             // The diagonal is hidden when both edges are solid.
             if !solid[j] && !(j == 2 && solid[0] && solid[1]) {
-                sum += u32::from(ctx.light_at(px, py, pz));
+                let (sl, bl) = ctx.lights(px, py, pz);
+                ssum += u32::from(sl);
+                bsum += u32::from(bl);
                 cnt += 1;
             }
         }
         let level = if solid[0] && solid[1] { 3 } else { solid[0] as usize + solid[1] as usize + solid[2] as usize };
-        let smooth = sum as f32 / cnt as f32;
-        let l = light::brightness(smooth.floor() as u8) + (light::brightness(smooth.ceil() as u8) - light::brightness(smooth.floor() as u8)) * smooth.fract();
-        out[i] = f.shade * AO_CURVE[level] * l;
+        out[i] = Corner { ao: AO_CURVE[level], sky: ssum as f32 / cnt as f32 * 17.0, block: bsum as f32 / cnt as f32 * 17.0 };
     }
     out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_box(ctx: &Ctx<'_>, cache: &mut Cache<'_>, target: &mut Builder, x: i32, y: i32, z: i32, b: &Aabb, info: &Info, tint: [u8; 4]) {
-    let own = ctx.light_at(x, y, z);
+    let own = (x, y, z);
     for f in &FACES {
         let axis = f.normal.iter().position(|&v| v != 0).unwrap();
         let positive = f.normal[axis] > 0;
@@ -468,12 +516,11 @@ fn emit_box(ctx: &Ctx<'_>, cache: &mut Cache<'_>, target: &mut Builder, x: i32, 
             if cache.info(ctx.region.get(x + nx, y + ny, z + nz)).occludes {
                 continue;
             }
-            ctx.light_at(x + nx, y + ny, z + nz).max(own)
+            ctx.lights_max((x + nx, y + ny, z + nz), own)
         } else {
-            own
+            ctx.lights_max(own, own)
         };
-        let shade = f.shade * light::brightness(l);
-        target.box_face(x, y, z, f, b, info, tint, shade);
+        target.box_face(x, y, z, f, b, info, tint, l);
     }
 }
 
@@ -501,12 +548,12 @@ impl Builder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cube_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, info: &Info, tint: [u8; 4], shade: [f32; 4], top: u16, alpha: u8) {
+    fn cube_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, info: &Info, tint: [u8; 4], shade: [Corner; 4], top: u16, alpha: u8) {
         let tex = &info.tex;
         let (tface, rot) = Self::oriented(f.face, info.axis);
         let color = if tex.tinted(tface) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
         let base = self.vertices.len() as u32;
-        let mut flags = u8::from(alpha < 255);
+        let mut flags = u8::from(alpha < 255) | info.material_flags();
         if tex.overlay(tface) {
             flags |= FLAG_OVERLAY;
         }
@@ -520,13 +567,17 @@ impl Builder {
                 pos: [(x * 16 + c[0] * 16) as u16, (y * 16) as u16 + py, (z * 16 + c[2] * 16) as u16],
                 layer: tex.layer(tface),
                 uv,
-                shade: (shade[i].clamp(0.0, 1.0) * 255.0) as u8,
+                ao: (shade[i].ao.clamp(0.0, 1.0) * 255.0) as u8,
                 flags,
                 color: [color[0], color[1], color[2], alpha],
+                light: [shade[i].sky.clamp(0.0, 255.0) as u8, shade[i].block.clamp(0.0, 255.0) as u8],
+                normal: f.index,
+                pad: 0,
             });
         }
         // Flip the split diagonal so shading interpolates without a visible seam.
-        if shade[0] + shade[2] < shade[1] + shade[3] {
+        let w = |c: &Corner| c.ao * (c.sky.max(c.block) + 16.0);
+        if w(&shade[0]) + w(&shade[2]) < w(&shade[1]) + w(&shade[3]) {
             self.indices.extend([base + 1, base + 2, base + 3, base + 1, base + 3, base]);
         } else {
             self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -536,11 +587,11 @@ impl Builder {
     /// One face of a sub-block box; UVs are the box's position on the face,
     /// so slabs show the matching half of the texture as in Bedrock.
     #[allow(clippy::too_many_arguments)]
-    fn box_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, b: &Aabb, info: &Info, tint: [u8; 4], shade: f32) {
+    fn box_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, b: &Aabb, info: &Info, tint: [u8; 4], light: [u8; 2]) {
         let tex = &info.tex;
         let color = if tex.tinted(f.face) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
         let base = self.vertices.len() as u32;
-        let flags = if tex.overlay(f.face) { FLAG_OVERLAY } else { 0 } | u8::from(info.blend);
+        let flags = if tex.overlay(f.face) { FLAG_OVERLAY } else { 0 } | u8::from(info.blend) | info.material_flags();
         let alpha = 255;
         for c in &f.corners {
             let p = [0, 1, 2].map(|a| if c[a] == 1 { b.max[a] } else { b.min[a] });
@@ -557,15 +608,20 @@ impl Builder {
                 pos: [(x * 16) as u16 + u16::from(px), (y * 16) as u16 + u16::from(py), (z * 16) as u16 + u16::from(pz)],
                 layer: tex.layer(f.face),
                 uv,
-                shade: (shade.clamp(0.0, 1.0) * 255.0) as u8,
+                ao: 255,
                 flags,
                 color: [color[0], color[1], color[2], alpha],
+                light,
+                normal: f.index,
+                pad: 0,
             });
         }
         self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    fn cross(&mut self, x: i32, y: i32, z: i32, tex: &BlockTextures, tint: [u8; 4], shade: f32) {
+    fn cross(&mut self, x: i32, y: i32, z: i32, info: &Info, tint: [u8; 4], light: [u8; 2]) {
+        let tex = &info.tex;
+        let flags = FLAG_WAVE | info.material_flags();
         let tint = if tex.tinted(Face::North) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
         let layer = tex.layer(Face::North);
         let (bx, by, bz) = ((x * 16) as u16, (y * 16) as u16, (z * 16) as u16);
@@ -579,9 +635,12 @@ impl Builder {
                     pos: [bx + cx, by + cy, bz + cz],
                     layer,
                     uv,
-                    shade: (shade.clamp(0.0, 1.0) * 255.0) as u8,
-                    flags: 0,
+                    ao: 230,
+                    flags,
                     color: [tint[0], tint[1], tint[2], 255],
+                    light,
+                    normal: NORMAL_PLANT,
+                    pad: 0,
                 });
             }
             self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -620,7 +679,7 @@ mod tests {
         assert_eq!(quads(&m), 6);
         assert_eq!(m.translucent_indices(), 0);
         // Fully lit: no neighbours, no AO.
-        assert!(m.vertices.iter().any(|v| v.shade == 255));
+        assert!(m.vertices.iter().any(|v| v.ao == 255 && v.light[0] == 255));
     }
 
     #[test]
@@ -684,7 +743,7 @@ mod tests {
         }
         c.set_block(BlockPos::new(0, 1, 1), stone); // a wall next to the centre top
         let m = mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap();
-        assert!(m.vertices.iter().any(|v| v.shade < 255 && v.pos[1] == 16));
+        assert!(m.vertices.iter().any(|v| v.ao < 255 && v.pos[1] == 16));
     }
 
     #[test]
@@ -709,12 +768,12 @@ mod tests {
                 c.set_block(BlockPos::new(x, 8, z), stone);
             }
         }
-        let top_shade = |m: &SectionMesh| m.vertices.iter().filter(|v| v.pos[1] == 16 && v.pos[0] == 8 * 16 && v.pos[2] == 8 * 16).map(|v| v.shade).max().unwrap();
+        let top_shade = |m: &SectionMesh| m.vertices.iter().filter(|v| v.pos[1] == 16 && v.pos[0] == 8 * 16 && v.pos[2] == 8 * 16).map(|v| v.light[0].max(v.light[1])).max().unwrap();
         let dark = top_shade(&mesh_section(&hood(c.clone()), 0, &r, &t, &BiomeTable::fallback()).unwrap());
         c.set_block(BlockPos::new(8, 1, 8), r.intern_name("minecraft:torch"));
         let lit = top_shade(&mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap());
         // Sky light leaks in from the open sides: 8 blocks in it is level 7.
-        assert!(dark < 100, "covered floor is dark ({dark})");
+        assert!(dark <= 8 * 17, "covered floor is dark ({dark})");
         assert!(lit > dark + 80, "torch lights the floor ({dark} -> {lit})");
     }
 

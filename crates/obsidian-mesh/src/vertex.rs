@@ -1,4 +1,4 @@
-/// One mesh vertex, 16 bytes.
+/// One mesh vertex, 20 bytes.
 ///
 /// Positions are in 1/16-block units relative to the section's minimum
 /// corner (0..=256 per axis), so sub-block shapes stay exact and large world
@@ -12,20 +12,28 @@ pub struct Vertex {
     pub layer: u16,
     /// Texture coordinates in 1/16 of the texture (0..=16).
     pub uv: [u8; 2],
-    /// Brightness 0..=255 (face direction times ambient occlusion).
-    pub shade: u8,
-    /// Bit 0: translucent pass.
+    /// Ambient occlusion 0..=255 (255 = unoccluded).
+    pub ao: u8,
+    /// Material bits, see the `FLAG_*` constants in the mesher.
     pub flags: u8,
     /// RGBA multiplier (biome tint, liquid alpha).
     pub color: [u8; 4],
+    /// Smooth sky light and block light, level x 17 (0..=255).
+    pub light: [u8; 2],
+    /// Face normal: 0 up, 1 down, 2 north, 3 south, 4 east, 5 west,
+    /// 6 plant (lit like an upward face, two-sided).
+    pub normal: u8,
+    pub pad: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<Vertex>() == 16);
+const _: () = assert!(std::mem::size_of::<Vertex>() == 20);
+
+pub const NORMAL_PLANT: u8 = 6;
 
 impl Vertex {
     /// Raw bytes for upload.
     pub fn slice_as_bytes(v: &[Vertex]) -> &[u8] {
-        // SAFETY: Vertex is repr(C), 16 bytes, made only of integer fields
+        // SAFETY: Vertex is repr(C), 20 bytes, made only of integer fields
         // with no padding (checked by the size assertion above).
         unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
     }

@@ -70,7 +70,9 @@ flying (WASD, Space/Shift up/down, Ctrl faster, wheel for speed) and walking
 (WASD, Space jump, Ctrl sprint). Left click breaks a block, right click
 places the selected one (1-9), middle click picks; E opens the inventory; edits are not saved. F2
 takes a screenshot. `--benchmark <secs>` prints performance numbers;
-`--mute` turns sound off.
+`--mute` turns sound off. T moves time forward an hour.
+Graphics options (`--msaa`, `--shadows`, `--time`...) are in
+[docs/rendering.md](docs/rendering.md).
 
 ## Repository layout
 

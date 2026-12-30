@@ -3,14 +3,16 @@
 
 use std::path::PathBuf;
 
-const SHADERS: &[&str] = &["terrain"];
+const SHADERS: &[&str] = &["terrain", "sky", "composite", "hud"];
 
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     for name in SHADERS {
         let src_path = format!("shaders/{name}.wgsl");
         println!("cargo:rerun-if-changed={src_path}");
-        let src = std::fs::read_to_string(&src_path).unwrap();
+        println!("cargo:rerun-if-changed=shaders/common.wgsl");
+        // Every shader starts with the shared definitions.
+        let src = std::fs::read_to_string("shaders/common.wgsl").unwrap() + &std::fs::read_to_string(&src_path).unwrap();
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&src, &src_path)));
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::IMMEDIATES)
             .validate(&module)

@@ -3,7 +3,12 @@
 //! Vulkan 1.3 core with dynamic rendering and synchronization2, through ash.
 //! The renderer owns GPU copies of section meshes (keyed by caller-chosen
 //! ids) and the block texture array; each frame the caller supplies the
-//! camera and the list of sections to draw.
+//! camera, the time of day and the sections to draw.
+//!
+//! Frame: (1) a sky lookup table from a physically based atmosphere, (2) a
+//! shadow map from the sun or moon, (3) the scene in HDR with MSAA (sky,
+//! opaque terrain with alpha-to-coverage, translucent terrain), resolved,
+//! (4) exposure + ACES tonemapping to the display, then the HUD.
 //!
 //! Resource lifetime: two frames in flight. Anything the GPU might still be
 //! reading (replaced meshes, staging buffers) goes on a retire list tagged
@@ -13,6 +18,7 @@
 mod context;
 mod pipeline;
 mod resources;
+pub mod sky;
 mod swapchain;
 mod texture;
 
@@ -20,7 +26,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ash::vk;
-use glam::{Mat4, Vec3};
+use glam::{DMat4, DVec3, Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 use obsidian_assets::TextureArray;
 use obsidian_mesh::{SectionMesh, Vertex};
@@ -28,8 +34,8 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use thiserror::Error;
 
 use crate::context::Context;
-use crate::pipeline::{ORIGIN_OFFSET, Pipelines, Push};
-use crate::resources::{Buffer, image_barrier};
+use crate::pipeline::{DEPTH_FORMAT, HDR_FORMAT, Pipelines, Push, SHADOW_FORMAT};
+use crate::resources::{Buffer, Image, image_barrier};
 use crate::swapchain::Swapchain;
 use crate::texture::GpuTextures;
 
@@ -56,6 +62,18 @@ pub struct RendererOptions {
     pub vsync: bool,
     pub validation: bool,
     pub gpu_index: Option<usize>,
+    /// MSAA samples (1, 2, 4 or 8; lowered to what the GPU supports).
+    pub msaa: u32,
+    /// Shadow map size in texels; 0 turns shadows off.
+    pub shadow_resolution: u32,
+    /// Half-width of the shadowed area around the camera, in blocks.
+    pub shadow_distance: f32,
+}
+
+impl Default for RendererOptions {
+    fn default() -> Self {
+        Self { vsync: true, validation: false, gpu_index: None, msaa: 4, shadow_resolution: 4096, shadow_distance: 96.0 }
+    }
 }
 
 /// One section to draw: mesh id and its minimum corner relative to the camera.
@@ -66,14 +84,21 @@ pub struct Draw {
 }
 
 pub struct FrameInput<'a> {
+    /// Camera-relative view-projection (reverse-Z).
     pub view_proj: Mat4,
-    /// Linear-space sky colour; also the fog colour.
-    pub sky: [f32; 3],
+    /// Camera position in the world (for the shadow map and noise).
+    pub camera: DVec3,
+    /// Time of day in ticks (0 sunrise, 6000 noon, 18000 midnight).
+    pub time_of_day: f64,
+    /// Seconds since start, for animation (waves, wind, clouds).
+    pub seconds: f32,
     pub fog_start: f32,
     pub fog_end: f32,
     pub opaque: &'a [Draw],
     /// Drawn after opaque, in the given order (far to near).
     pub translucent: &'a [Draw],
+    /// Sections that may cast shadows into view (not frustum culled).
+    pub shadow_casters: &'a [Draw],
     /// Screen overlay (HUD): a mesh drawn last, blended, with its own
     /// projection and no fog. All its indices count as translucent.
     pub overlay: Option<(MeshId, Mat4)>,
@@ -85,6 +110,88 @@ pub struct Stats {
     pub mesh_bytes: u64,
     pub draws: usize,
     pub triangles: u64,
+}
+
+/// Per-frame uniforms (see `Globals` in shaders/common.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Globals {
+    view_proj: [f32; 16],
+    inv_view_proj: [f32; 16],
+    shadow_mat: [f32; 16],
+    sun_dir: [f32; 4],
+    moon_dir: [f32; 4],
+    light_dir: [f32; 4],
+    light_color: [f32; 4],
+    fog: [f32; 4],
+    camera: [f32; 4],
+    params: [f32; 4],
+    screen: [f32; 4],
+    block_light: [f32; 4],
+    params2: [f32; 4],
+    sun_color: [f32; 4],
+    moon_color: [f32; 4],
+}
+
+const SKY_LUT_SIZE: (u32, u32) = (256, 128);
+/// Clouds' height (world y).
+const CLOUD_Y: f64 = 192.0;
+
+/// Screen-sized render targets, recreated with the swapchain.
+struct Targets {
+    /// Multisampled scene colour (absent without MSAA: draw into `hdr`).
+    color_msaa: Option<Image>,
+    depth: Image,
+    /// Single-sample copy of the opaque depth, read by water.
+    depth_resolved: Image,
+    /// Resolved HDR scene, read by the composite pass.
+    hdr: Image,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_2d(ctx: &Context, w: u32, h: u32, format: vk::Format, usage: vk::ImageUsageFlags, samples: vk::SampleCountFlags, aspect: vk::ImageAspectFlags, name: &str) -> Result<Image> {
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D { width: w.max(1), height: h.max(1), depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(samples)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    Image::new(ctx, &info, vk::ImageViewType::TYPE_2D, aspect, name)
+}
+
+impl Targets {
+    fn new(ctx: &Context, extent: vk::Extent2D, samples: vk::SampleCountFlags) -> Result<Self> {
+        let (w, h) = (extent.width, extent.height);
+        let color = vk::ImageAspectFlags::COLOR;
+        let msaa = samples != vk::SampleCountFlags::TYPE_1;
+        let color_msaa = if msaa { Some(image_2d(ctx, w, h, HDR_FORMAT, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, samples, color, "scene msaa")?) } else { None };
+        let depth = image_2d(ctx, w, h, DEPTH_FORMAT, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC, samples, vk::ImageAspectFlags::DEPTH, "scene depth")?;
+        let depth_resolved = image_2d(
+            ctx,
+            w,
+            h,
+            DEPTH_FORMAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageAspectFlags::DEPTH,
+            "scene depth resolved",
+        )?;
+        let hdr = image_2d(ctx, w, h, HDR_FORMAT, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED, vk::SampleCountFlags::TYPE_1, color, "scene hdr")?;
+        Ok(Self { color_msaa, depth, depth_resolved, hdr })
+    }
+
+    fn destroy(self, ctx: &Context) {
+        if let Some(i) = self.color_msaa {
+            i.destroy(ctx);
+        }
+        self.depth.destroy(ctx);
+        self.depth_resolved.destroy(ctx);
+        self.hdr.destroy(ctx);
+    }
 }
 
 struct GpuMesh {
@@ -116,8 +223,18 @@ pub struct Renderer {
     swapchain: Option<Swapchain>,
     pipelines: Pipelines,
     descriptor_pool: vk::DescriptorPool,
-    descriptor_set: vk::DescriptorSet,
+    /// One per frame in flight (each points at its own uniform buffer).
+    sets: Vec<vk::DescriptorSet>,
+    uniforms: Vec<Buffer>,
     textures: Option<GpuTextures>,
+    targets: Option<Targets>,
+    sky_lut: Image,
+    shadow: Image,
+    shadow_resolution: u32,
+    shadow_distance: f32,
+    samples: vk::SampleCountFlags,
+    linear_sampler: vk::Sampler,
+    shadow_sampler: vk::Sampler,
     upload_pool: vk::CommandPool,
     frames: Vec<Frame>,
     frame_number: u64,
@@ -139,17 +256,71 @@ impl Renderer {
         // SAFETY: forwarded caller contract.
         let ctx = unsafe { Context::new(display, window, options.validation, options.gpu_index)? };
         let swapchain = Swapchain::new(&ctx, size, options.vsync, vk::SwapchainKHR::null())?;
-        let pipelines = Pipelines::new(&ctx, swapchain.format)?;
+        let samples = pick_samples(&ctx, options.msaa);
+        let pipelines = Pipelines::new(&ctx, swapchain.format, samples)?;
         let d = &ctx.device;
 
+        let n = FRAMES_IN_FLIGHT as u32;
         let pool_sizes = [
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1),
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(1),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(5 * n),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(3 * n),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(n),
         ];
         // SAFETY: valid device; objects destroyed in Drop.
-        let descriptor_pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes), None)? };
-        let layouts = [pipelines.set_layout];
-        let descriptor_set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(descriptor_pool).set_layouts(&layouts))?[0] };
+        let descriptor_pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(n).pool_sizes(&pool_sizes), None)? };
+        let layouts = vec![pipelines.set_layout; FRAMES_IN_FLIGHT];
+        let sets = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(descriptor_pool).set_layouts(&layouts))? };
+        let mut uniforms = Vec::new();
+        for _ in 0..FRAMES_IN_FLIGHT {
+            uniforms.push(Buffer::new(&ctx, std::mem::size_of::<Globals>() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER, MemoryLocation::CpuToGpu, "globals")?);
+        }
+        let shadow_resolution = options.shadow_resolution.min(ctx.limits.max_image_dimension2_d);
+        let shadow = image_2d(
+            &ctx,
+            shadow_resolution.max(16),
+            shadow_resolution.max(16),
+            SHADOW_FORMAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageAspectFlags::DEPTH,
+            "shadow map",
+        )?;
+        let sky_lut = image_2d(
+            &ctx,
+            SKY_LUT_SIZE.0,
+            SKY_LUT_SIZE.1,
+            HDR_FORMAT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageAspectFlags::COLOR,
+            "sky lut",
+        )?;
+        let targets = Targets::new(&ctx, swapchain.extent, samples)?;
+        let linear_sampler = unsafe {
+            d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?
+        };
+        let shadow_sampler = unsafe {
+            d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .compare_enable(true)
+                    .compare_op(vk::CompareOp::LESS_OR_EQUAL),
+                None,
+            )?
+        };
+        tracing::info!(msaa = ?samples, shadow_resolution, "renderer settings");
 
         let upload_pool = unsafe {
             d.create_command_pool(
@@ -173,8 +344,17 @@ impl Renderer {
             swapchain: Some(swapchain),
             pipelines,
             descriptor_pool,
-            descriptor_set,
+            sets,
+            uniforms,
             textures: None,
+            targets: Some(targets),
+            sky_lut,
+            shadow,
+            shadow_resolution,
+            shadow_distance: options.shadow_distance,
+            samples,
+            linear_sampler,
+            shadow_sampler,
             upload_pool,
             frames,
             frame_number: 0,
@@ -218,17 +398,79 @@ impl Renderer {
         // SAFETY: waiting for idle makes it safe to replace in-use objects.
         unsafe { self.ctx.device.device_wait_idle()? };
         let new = GpuTextures::upload(&self.ctx, self.upload_pool, array)?;
-        let image_info = [vk::DescriptorImageInfo::default().image_view(new.image.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let sampler_info = [vk::DescriptorImageInfo::default().sampler(new.sampler)];
-        let writes = [
-            vk::WriteDescriptorSet::default().dst_set(self.descriptor_set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image_info),
-            vk::WriteDescriptorSet::default().dst_set(self.descriptor_set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler_info),
-        ];
-        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         if let Some(old) = self.textures.replace(new) {
             old.destroy(&self.ctx);
         }
+        self.write_descriptors();
         Ok(())
+    }
+
+    /// Points every frame's descriptor set at the current resources. Call
+    /// with the device idle.
+    fn write_descriptors(&self) {
+        let (Some(tex), Some(targets)) = (&self.textures, &self.targets) else { return };
+        let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let img = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(ro)];
+        let smp = |s| [vk::DescriptorImageInfo::default().sampler(s)];
+        let (t0, t1, t2, t3, t5, t6, t7) = (img(tex.image.view), smp(tex.sampler), img(self.shadow.view), smp(self.shadow_sampler), img(self.sky_lut.view), smp(self.linear_sampler), img(targets.hdr.view));
+        let t8 = img(targets.depth_resolved.view);
+        for (set, ubo) in self.sets.iter().zip(&self.uniforms) {
+            let b4 = [vk::DescriptorBufferInfo::default().buffer(ubo.buffer).offset(0).range(std::mem::size_of::<Globals>() as u64)];
+            let w = |binding: u32, ty: vk::DescriptorType| vk::WriteDescriptorSet::default().dst_set(*set).dst_binding(binding).descriptor_type(ty);
+            let writes = [
+                w(0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&t0),
+                w(1, vk::DescriptorType::SAMPLER).image_info(&t1),
+                w(2, vk::DescriptorType::SAMPLED_IMAGE).image_info(&t2),
+                w(3, vk::DescriptorType::SAMPLER).image_info(&t3),
+                w(4, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&b4),
+                w(5, vk::DescriptorType::SAMPLED_IMAGE).image_info(&t5),
+                w(6, vk::DescriptorType::SAMPLER).image_info(&t6),
+                w(7, vk::DescriptorType::SAMPLED_IMAGE).image_info(&t7),
+                w(8, vk::DescriptorType::SAMPLED_IMAGE).image_info(&t8),
+            ];
+            // SAFETY: the device is idle; all referenced objects are alive.
+            unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+        }
+    }
+
+    /// Uniforms for one frame: camera, sun and moon, shadow projection, fog.
+    fn globals(&self, input: &FrameInput<'_>, extent: vk::Extent2D) -> (Globals, bool) {
+        let cel = sky::celestial(input.time_of_day);
+        let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
+        let half = self.shadow_distance;
+        let res = self.shadow_resolution.max(16) as f32;
+        let texel = 2.0 * half / res;
+        let shadows = self.shadow_resolution > 0 && cel.light_on;
+        // Light space, centred on the camera and snapped to whole texels so
+        // shadow edges do not crawl as the camera moves.
+        let fwd = (-cel.light_dir).as_dvec3();
+        let up = if fwd.y.abs() > 0.99 { DVec3::Z } else { DVec3::Y };
+        let view = DMat4::look_to_rh(DVec3::ZERO, fwd, up);
+        let c = view.transform_point3(input.camera);
+        let t = f64::from(texel);
+        let delta = DVec3::new((c.x / t).floor() * t - c.x, (c.y / t).floor() * t - c.y, 0.0);
+        let shadow_view = DMat4::from_translation(-delta) * view;
+        let proj = Mat4::orthographic_rh(-half, half, -half, half, -320.0, 320.0);
+        let shadow_mat = proj * shadow_view.as_mat4();
+        let cam = input.camera;
+        let g = Globals {
+            view_proj: input.view_proj.to_cols_array(),
+            inv_view_proj: input.view_proj.inverse().to_cols_array(),
+            shadow_mat: shadow_mat.to_cols_array(),
+            sun_dir: v4(cel.sun_dir, sky::SUN_INTENSITY),
+            moon_dir: v4(cel.moon_dir, sky::MOON_INTENSITY),
+            light_dir: v4(cel.light_dir, if shadows { 1.0 } else { 0.0 }),
+            light_color: v4(cel.light_color, if cel.light_on { 1.0 } else { 0.0 }),
+            fog: [input.fog_start, input.fog_end, 1.0 / 1600.0, 0.0],
+            camera: [cam.x.rem_euclid(4096.0) as f32, cam.y as f32, cam.z.rem_euclid(4096.0) as f32, input.seconds],
+            params: [cel.exposure, half, (CLOUD_Y - cam.y) as f32, cel.stars],
+            screen: [extent.width as f32, extent.height as f32, 1.0 / extent.width as f32, 1.0 / extent.height as f32],
+            block_light: [1.0 * 7.0, 0.66 * 7.0, 0.36 * 7.0, 0.0],
+            params2: [texel, 0.42, 0.0, 0.0],
+            sun_color: v4(cel.sun_color, 0.0),
+            moon_color: v4(cel.moon_color, 0.0),
+        };
+        (g, shadows)
     }
 
     /// Uploads (or replaces) a section mesh. The copy is recorded into the
@@ -298,6 +540,12 @@ impl Renderer {
             old.destroy(&self.ctx);
         }
         self.swapchain = Some(new?);
+        if let Some(t) = self.targets.take() {
+            t.destroy(&self.ctx);
+        }
+        let extent = self.swapchain.as_ref().unwrap().extent;
+        self.targets = Some(Targets::new(&self.ctx, extent, self.samples)?);
+        self.write_descriptors();
         self.needs_resize = false;
         Ok(())
     }
@@ -327,8 +575,17 @@ impl Renderer {
             }
             Err(e) => return Err(e.into()),
         };
-        let (image, view, extent, depth_image, depth_view, render_finished, can_capture) =
-            (sc.images[image_index], sc.views[image_index], sc.extent, sc.depth.image, sc.depth.view, sc.render_finished[image_index], sc.supports_capture);
+        let (image, view, extent, render_finished, can_capture) = (sc.images[image_index], sc.views[image_index], sc.extent, sc.render_finished[image_index], sc.supports_capture);
+
+        // Uniforms for this frame slot (its previous use has completed).
+        let (globals, shadows) = self.globals(input, extent);
+        {
+            let slice = self.uniforms[slot].allocation.as_mut().and_then(|a| a.mapped_slice_mut()).ok_or_else(|| Error::Alloc("uniform buffer is not host-mapped".into()))?;
+            // SAFETY: Globals is repr(C) plain f32 data.
+            let bytes = unsafe { std::slice::from_raw_parts((&globals as *const Globals).cast::<u8>(), std::mem::size_of::<Globals>()) };
+            slice[..bytes.len()].copy_from_slice(bytes);
+        }
+        let set = self.sets[slot];
 
         let frame = &self.frames[slot];
         let cmd = frame.cmd;
@@ -357,92 +614,192 @@ impl Renderer {
         }
 
         let color = vk::ImageAspectFlags::COLOR;
-        image_barrier(
-            &self.ctx,
-            cmd,
-            image,
-            color,
-            (vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-            (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::NONE),
-            (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
-            (0, 1),
-            1,
-        );
-        image_barrier(
-            &self.ctx,
-            cmd,
-            depth_image,
-            vk::ImageAspectFlags::DEPTH,
-            (vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL),
-            (vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS, vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE),
-            (vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS, vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE),
-            (0, 1),
-            1,
-        );
-
-        let color_attachment = [vk::RenderingAttachmentInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [input.sky[0], input.sky[1], input.sky[2], 1.0] } })];
-        let depth_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(depth_view)
-            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
-        let render_area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
-        let rendering = vk::RenderingInfo::default().render_area(render_area).layer_count(1).color_attachments(&color_attachment).depth_attachment(&depth_attachment);
-
-        let push = Push {
-            view_proj: input.view_proj.to_cols_array(),
-            origin: [0.0; 4],
-            fog_color: [input.sky[0], input.sky[1], input.sky[2], 1.0],
-            fog: [input.fog_start, input.fog_end, 0.0, 0.0],
-        };
-        // SAFETY: Push is repr(C) plain f32 data.
-        let push_bytes = unsafe { std::slice::from_raw_parts((&push as *const Push).cast::<u8>(), std::mem::size_of::<Push>()) };
+        let depth_aspect = vk::ImageAspectFlags::DEPTH;
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        let layout = self.pipelines.layout;
+        let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let attach = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let depth_attach = vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL;
+        let all = (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::NONE);
+        let color_write = (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
+        let depth_tests = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+        let depth_write = (depth_tests, vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE);
+        let sampled = (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ);
+        let rect = |w: u32, h: u32| vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } };
+        let viewport = |w: u32, h: u32| [vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }];
+        let default_push = Push::default();
 
         let mut draws = 0usize;
         let mut triangles = 0u64;
-        unsafe {
-            d.cmd_begin_rendering(cmd, &rendering);
-            d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
-            d.cmd_set_scissor(cmd, 0, &[render_area]);
-            for (pipeline, list, translucent) in [(self.pipelines.opaque, input.opaque, false), (self.pipelines.translucent, input.translucent, true)] {
-                if list.is_empty() {
+        let meshes = &self.meshes;
+        // Draws the opaque or translucent part of each listed section.
+        let draw_sections = |list: &[Draw], translucent: bool, draws: &mut usize, triangles: &mut u64| {
+            for draw in list {
+                let Some(m) = meshes.get(&draw.mesh) else { continue };
+                let (count, first) = if translucent { (m.translucent, m.opaque) } else { (m.opaque, 0) };
+                if count == 0 {
                     continue;
                 }
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, &[self.descriptor_set], &[]);
-                d.cmd_push_constants(cmd, self.pipelines.layout, stages, 0, push_bytes);
-                for draw in list {
-                    let Some(m) = self.meshes.get(&draw.mesh) else { continue };
-                    let (count, first) = if translucent { (m.translucent, m.opaque) } else { (m.opaque, 0) };
-                    if count == 0 {
-                        continue;
-                    }
-                    let origin = [draw.origin.x, draw.origin.y, draw.origin.z, 0.0];
-                    let origin_bytes = std::slice::from_raw_parts(origin.as_ptr().cast::<u8>(), 16);
-                    d.cmd_push_constants(cmd, self.pipelines.layout, stages, ORIGIN_OFFSET, origin_bytes);
+                let push = Push { origin: [draw.origin.x, draw.origin.y, draw.origin.z, 0.0], ..Push::default() };
+                // SAFETY: recording state; buffers are alive for this frame.
+                unsafe {
+                    d.cmd_push_constants(cmd, layout, stages, 0, &push.bytes()[..32]);
                     d.cmd_bind_vertex_buffers(cmd, 0, &[m.buffer.buffer], &[0]);
                     d.cmd_bind_index_buffer(cmd, m.buffer.buffer, m.index_offset, vk::IndexType::UINT32);
                     d.cmd_draw_indexed(cmd, count, 1, first, 0, 0);
-                    draws += 1;
-                    triangles += u64::from(count / 3);
                 }
+                *draws += 1;
+                *triangles += u64::from(count / 3);
             }
+        };
+
+        // 1. Sky lookup table.
+        let (lw, lh) = SKY_LUT_SIZE;
+        image_barrier(&self.ctx, cmd, self.sky_lut.image, color, (vk::ImageLayout::UNDEFINED, attach), all, color_write, (0, 1), 1);
+        let lut_att = [vk::RenderingAttachmentInfo::default().image_view(self.sky_lut.view).image_layout(attach).load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::STORE)];
+        unsafe {
+            d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(rect(lw, lh)).layer_count(1).color_attachments(&lut_att));
+            d.cmd_set_viewport(cmd, 0, &viewport(lw, lh));
+            d.cmd_set_scissor(cmd, 0, &[rect(lw, lh)]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.sky_lut);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+            d.cmd_push_constants(cmd, layout, stages, 0, default_push.bytes());
+            d.cmd_draw(cmd, 3, 1, 0, 0);
+            d.cmd_end_rendering(cmd);
+        }
+        image_barrier(&self.ctx, cmd, self.sky_lut.image, color, (attach, ro), color_write, sampled, (0, 1), 1);
+
+        // 2. Shadow map (always cleared, so it is valid to sample).
+        let sres = self.shadow_resolution.max(16);
+        image_barrier(&self.ctx, cmd, self.shadow.image, depth_aspect, (vk::ImageLayout::UNDEFINED, depth_attach), all, depth_write, (0, 1), 1);
+        let shadow_att = vk::RenderingAttachmentInfo::default()
+            .image_view(self.shadow.view)
+            .image_layout(depth_attach)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+        unsafe {
+            d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(rect(sres, sres)).layer_count(1).depth_attachment(&shadow_att));
+            if shadows {
+                d.cmd_set_viewport(cmd, 0, &viewport(sres, sres));
+                d.cmd_set_scissor(cmd, 0, &[rect(sres, sres)]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.shadow);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+                d.cmd_push_constants(cmd, layout, stages, 0, default_push.bytes());
+                let (mut sd, mut st) = (0, 0);
+                draw_sections(input.shadow_casters, false, &mut sd, &mut st);
+            }
+            d.cmd_end_rendering(cmd);
+        }
+        image_barrier(&self.ctx, cmd, self.shadow.image, depth_aspect, (depth_attach, ro), (vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS, vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE), sampled, (0, 1), 1);
+
+        // 3. Scene, in HDR with MSAA, resolved into `hdr`.
+        let targets = self.targets.as_ref().expect("render targets exist");
+        let (w, h) = (extent.width, extent.height);
+        let scene_target = targets.color_msaa.as_ref().unwrap_or(&targets.hdr);
+        image_barrier(&self.ctx, cmd, scene_target.image, color, (vk::ImageLayout::UNDEFINED, attach), all, color_write, (0, 1), 1);
+        if targets.color_msaa.is_some() {
+            image_barrier(&self.ctx, cmd, targets.hdr.image, color, (vk::ImageLayout::UNDEFINED, attach), all, color_write, (0, 1), 1);
+        }
+        image_barrier(&self.ctx, cmd, targets.depth.image, depth_aspect, (vk::ImageLayout::UNDEFINED, depth_attach), all, depth_write, (0, 1), 1);
+        let msaa = targets.color_msaa.is_some();
+        // 3a. Sky and opaque terrain. The opaque depth is resolved (or copied)
+        // into `depth_resolved` so water can measure its own thickness.
+        let opaque_color = [vk::RenderingAttachmentInfo::default()
+            .image_view(scene_target.view)
+            .image_layout(attach)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let mut opaque_depth = vk::RenderingAttachmentInfo::default()
+            .image_view(targets.depth.view)
+            .image_layout(depth_attach)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
+        if msaa {
+            image_barrier(&self.ctx, cmd, targets.depth_resolved.image, depth_aspect, (vk::ImageLayout::UNDEFINED, depth_attach), all, depth_write, (0, 1), 1);
+            opaque_depth = opaque_depth.resolve_mode(vk::ResolveModeFlags::SAMPLE_ZERO).resolve_image_view(targets.depth_resolved.view).resolve_image_layout(depth_attach);
+        }
+        unsafe {
+            d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(rect(w, h)).layer_count(1).color_attachments(&opaque_color).depth_attachment(&opaque_depth));
+            d.cmd_set_viewport(cmd, 0, &viewport(w, h));
+            d.cmd_set_scissor(cmd, 0, &[rect(w, h)]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.sky);
+            d.cmd_push_constants(cmd, layout, stages, 0, default_push.bytes());
+            d.cmd_draw(cmd, 3, 1, 0, 0);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.opaque);
+            draw_sections(input.opaque, false, &mut draws, &mut triangles);
+            d.cmd_end_rendering(cmd);
+        }
+        let attachments_done = (
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | depth_tests,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        );
+        if msaa {
+            image_barrier(&self.ctx, cmd, targets.depth_resolved.image, depth_aspect, (depth_attach, ro), attachments_done, sampled, (0, 1), 1);
+        } else {
+            let transfer_read = (vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_READ);
+            let transfer_write = (vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
+            image_barrier(&self.ctx, cmd, targets.depth.image, depth_aspect, (depth_attach, vk::ImageLayout::TRANSFER_SRC_OPTIMAL), attachments_done, transfer_read, (0, 1), 1);
+            image_barrier(&self.ctx, cmd, targets.depth_resolved.image, depth_aspect, (vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL), all, transfer_write, (0, 1), 1);
+            let sub = vk::ImageSubresourceLayers::default().aspect_mask(depth_aspect).layer_count(1);
+            let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+            unsafe {
+                d.cmd_copy_image(cmd, targets.depth.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, targets.depth_resolved.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+            }
+            image_barrier(&self.ctx, cmd, targets.depth.image, depth_aspect, (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, depth_attach), transfer_read, depth_write, (0, 1), 1);
+            image_barrier(&self.ctx, cmd, targets.depth_resolved.image, depth_aspect, (vk::ImageLayout::TRANSFER_DST_OPTIMAL, ro), transfer_write, sampled, (0, 1), 1);
+        }
+        // The second pass continues on the same attachments.
+        let continue_barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(attachments_done.0)
+            .src_access_mask(attachments_done.1)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | depth_tests)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ)];
+        unsafe { d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&continue_barrier)) };
+
+        // 3b. Translucent terrain, then resolve the colour into `hdr`.
+        let mut blend_color = vk::RenderingAttachmentInfo::default()
+            .image_view(scene_target.view)
+            .image_layout(attach)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(if msaa { vk::AttachmentStoreOp::DONT_CARE } else { vk::AttachmentStoreOp::STORE });
+        if msaa {
+            blend_color = blend_color.resolve_mode(vk::ResolveModeFlags::AVERAGE).resolve_image_view(targets.hdr.view).resolve_image_layout(attach);
+        }
+        let blend_color = [blend_color];
+        let blend_depth =
+            vk::RenderingAttachmentInfo::default().image_view(targets.depth.view).image_layout(depth_attach).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::DONT_CARE);
+        unsafe {
+            d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(rect(w, h)).layer_count(1).color_attachments(&blend_color).depth_attachment(&blend_depth));
+            d.cmd_set_viewport(cmd, 0, &viewport(w, h));
+            d.cmd_set_scissor(cmd, 0, &[rect(w, h)]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.translucent);
+            draw_sections(input.translucent, true, &mut draws, &mut triangles);
+            d.cmd_end_rendering(cmd);
+        }
+        image_barrier(&self.ctx, cmd, targets.hdr.image, color, (attach, ro), color_write, sampled, (0, 1), 1);
+
+        // 4. Tonemap to the display, then the HUD.
+        image_barrier(&self.ctx, cmd, image, color, (vk::ImageLayout::UNDEFINED, attach), all, color_write, (0, 1), 1);
+        let out_att = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(attach).load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::STORE)];
+        unsafe {
+            d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(rect(w, h)).layer_count(1).color_attachments(&out_att));
+            d.cmd_set_viewport(cmd, 0, &viewport(w, h));
+            d.cmd_set_scissor(cmd, 0, &[rect(w, h)]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.composite);
+            d.cmd_push_constants(cmd, layout, stages, 0, default_push.bytes());
+            d.cmd_draw(cmd, 3, 1, 0, 0);
             if let Some((id, proj)) = input.overlay
                 && let Some(m) = self.meshes.get(&id)
                 && m.translucent > 0
             {
-                let hud = Push { view_proj: proj.to_cols_array(), origin: [0.0; 4], fog_color: [0.0; 4], fog: [f32::MAX, f32::MAX, 0.0, 0.0] };
-                let hud_bytes = std::slice::from_raw_parts((&hud as *const Push).cast::<u8>(), std::mem::size_of::<Push>());
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.translucent);
-                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, &[self.descriptor_set], &[]);
-                d.cmd_push_constants(cmd, self.pipelines.layout, stages, 0, hud_bytes);
+                let hud = Push { mat: proj.to_cols_array(), ..Push::default() };
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.hud);
+                d.cmd_push_constants(cmd, layout, stages, 0, hud.bytes());
                 d.cmd_bind_vertex_buffers(cmd, 0, &[m.buffer.buffer], &[0]);
                 d.cmd_bind_index_buffer(cmd, m.buffer.buffer, m.index_offset, vk::IndexType::UINT32);
                 d.cmd_draw_indexed(cmd, m.translucent, 1, m.opaque, 0, 0);
@@ -574,6 +931,21 @@ impl Drop for Renderer {
         if let Some(t) = self.textures.take() {
             t.destroy(&self.ctx);
         }
+        if let Some(t) = self.targets.take() {
+            t.destroy(&self.ctx);
+        }
+        for u in std::mem::take(&mut self.uniforms) {
+            u.destroy(&self.ctx);
+        }
+        // Placeholders keep the fields valid after the real images are gone.
+        let sky_lut = std::mem::replace(&mut self.sky_lut, Image { image: vk::Image::null(), view: vk::ImageView::null(), allocation: None });
+        sky_lut.destroy(&self.ctx);
+        let shadow = std::mem::replace(&mut self.shadow, Image { image: vk::Image::null(), view: vk::ImageView::null(), allocation: None });
+        shadow.destroy(&self.ctx);
+        unsafe {
+            self.ctx.device.destroy_sampler(self.linear_sampler, None);
+            self.ctx.device.destroy_sampler(self.shadow_sampler, None);
+        }
         if let Some(s) = self.swapchain.take() {
             s.destroy(&self.ctx);
         }
@@ -590,6 +962,17 @@ impl Drop for Renderer {
         self.pipelines.destroy(&self.ctx);
         // `ctx` drops last (field drop after this body).
     }
+}
+
+/// The largest supported sample count not above the request.
+fn pick_samples(ctx: &Context, wanted: u32) -> vk::SampleCountFlags {
+    let ok = ctx.limits.framebuffer_color_sample_counts & ctx.limits.framebuffer_depth_sample_counts;
+    for (n, flag) in [(8, vk::SampleCountFlags::TYPE_8), (4, vk::SampleCountFlags::TYPE_4), (2, vk::SampleCountFlags::TYPE_2)] {
+        if wanted >= n && ok.contains(flag) {
+            return flag;
+        }
+    }
+    vk::SampleCountFlags::TYPE_1
 }
 
 impl Renderer {

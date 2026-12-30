@@ -22,6 +22,8 @@ pub struct Context {
     pub physical: vk::PhysicalDevice,
     pub device_name: String,
     pub limits: vk::PhysicalDeviceLimits,
+    /// Anisotropic filtering is enabled.
+    pub anisotropy: bool,
     pub device: ash::Device,
     pub queue_family: u32,
     pub queue: vk::Queue,
@@ -156,7 +158,8 @@ impl Context {
         let queue_info = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&priorities)];
         let device_exts = [khr::swapchain::NAME.as_ptr()];
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
-        let features = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(false);
+        let anisotropy = unsafe { instance.get_physical_device_features(physical) }.sampler_anisotropy == vk::TRUE;
+        let features = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(anisotropy);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
             .enabled_extension_names(&device_exts)
@@ -185,6 +188,7 @@ impl Context {
             physical,
             device_name,
             limits,
+            anisotropy,
             device,
             queue_family,
             queue,

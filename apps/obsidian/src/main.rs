@@ -59,6 +59,12 @@ WORLD (pick one; default is --test-terrain):
     --flat                 Bedrock's default superflat layers
     --mute                 No sound (also implied by --capture and --benchmark)
     --inventory            Start with the inventory screen open
+    --time <TICKS>         Time of day (0 sunrise, 6000 noon, 12000 sunset, 18000
+                           midnight); default: the world's time, or noon
+    --freeze-time          Stop the day/night cycle
+    --msaa <N>             Multisample anti-aliasing: 1, 2, 4 (default) or 8
+    --shadows <RES>        Shadow map resolution (default 4096; 0 = no shadows)
+    --shadow-distance <B>  Shadowed radius in blocks (default 96)
     --test-terrain         Engine test terrain (not Bedrock world generation)
     --seed <N>             Seed for --test-terrain [default: 1]
 
@@ -109,6 +115,12 @@ struct Args {
     no_assets: bool,
     mute: bool,
     inventory: bool,
+    /// Time of day in ticks; None = the world's own time (noon otherwise).
+    time: Option<f64>,
+    freeze_time: bool,
+    msaa: u32,
+    shadow_resolution: u32,
+    shadow_distance: f32,
     packs: Vec<PathBuf>,
     view_distance: i32,
     pos: Option<DVec3>,
@@ -130,6 +142,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         no_assets: false,
         mute: false,
         inventory: false,
+        time: None,
+        freeze_time: false,
+        msaa: 4,
+        shadow_resolution: 4096,
+        shadow_distance: 96.0,
         packs: Vec::new(),
         view_distance: 8,
         pos: None,
@@ -166,6 +183,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--no-assets" => a.no_assets = true,
             "--mute" => a.mute = true,
             "--inventory" => a.inventory = true,
+            "--time" => a.time = Some(value()?.parse()?),
+            "--freeze-time" => a.freeze_time = true,
+            "--msaa" => a.msaa = value()?.parse()?,
+            "--shadows" => a.shadow_resolution = value()?.parse()?,
+            "--shadow-distance" => a.shadow_distance = value()?.parse()?,
             "--pack" => a.packs.push(value()?.into()),
             "--view-distance" => a.view_distance = value()?.parse::<i32>()?.clamp(2, 64),
             "--pos" => {
@@ -243,6 +265,8 @@ struct App {
     sounds: Arc<obsidian_assets::sound::SoundTable>,
     audio: Option<audio::Audio>,
     sound_seed: u32,
+    /// Ticks; advances 20 per second unless frozen.
+    time_of_day: f64,
     /// Inventory screen: open, page, and the block list (built on first open).
     inventory_open: bool,
     inventory_page: usize,
@@ -315,6 +339,7 @@ impl App {
         let assets::Loaded { textures, biomes, sounds } = assets::load(args.assets.as_deref(), args.no_assets, &args.packs)?;
         let (pos, look) = (args.pos, args.look);
         let start_inventory = args.inventory;
+        let args_time = args.time;
         let args_no_sound = args.mute || args.capture.is_some() || args.benchmark.is_some();
         let camera = Camera::new(pos.unwrap_or(DVec3::new(0.5, 100.0, 0.5)), look.map_or(-45.0, |l| l.0), look.map_or(25.0, |l| l.1));
         let camera_eye = camera.position;
@@ -354,6 +379,7 @@ impl App {
                 }
             },
             sound_seed: 0x2545_f491,
+            time_of_day: args_time.unwrap_or(6000.0),
             inventory_open: start_inventory,
             inventory_page: 0,
             inventory_items: Vec::new(),
@@ -368,7 +394,14 @@ impl App {
             .with_inner_size(PhysicalSize::new(self.args.size.0, self.args.size.1));
         let window = Arc::new(event_loop.create_window(attrs)?);
         let size = window.inner_size();
-        let options = RendererOptions { vsync: self.args.vsync, validation: self.args.validation, gpu_index: self.args.gpu };
+        let options = RendererOptions {
+            vsync: self.args.vsync,
+            validation: self.args.validation,
+            gpu_index: self.args.gpu,
+            msaa: self.args.msaa,
+            shadow_resolution: self.args.shadow_resolution,
+            shadow_distance: self.args.shadow_distance,
+        };
         let display = window.display_handle()?.as_raw();
         let handle = window.window_handle()?.as_raw();
         // SAFETY: the window is kept alive in `self.window` for as long as the
@@ -389,6 +422,11 @@ impl App {
                 let world = obsidian_level::World::open(path).with_context(|| format!("cannot open world {}", path.display()))?;
                 let available: HashSet<ChunkPos> = world.chunk_positions(Dimension::Overworld)?.into_iter().collect();
                 tracing::info!(name = world.level().level_name, chunks = available.len(), "opened Bedrock world (read-only)");
+                if self.args.time.is_none()
+                    && let Some(t) = world.level().root.get_i64("Time")
+                {
+                    self.time_of_day = (t.rem_euclid(24000)) as f64;
+                }
                 if self.args.pos.is_none() {
                     let start = world.level().spawn.map(|(x, _, z)| ChunkPos::new(x >> 4, z >> 4)).filter(|c| available.contains(c));
                     // Spawn chunk if saved, else the middle of the saved area.
@@ -458,6 +496,12 @@ impl App {
         }
         if self.input.scroll() != 0.0 && !self.inventory_open {
             self.speed = (self.speed * 1.2f32.powf(self.input.scroll())).clamp(1.0, 500.0);
+        }
+        if self.input.pressed(KeyCode::KeyT) {
+            self.time_of_day = (self.time_of_day + 1000.0).rem_euclid(24000.0);
+        }
+        if !self.args.freeze_time && self.args.capture.is_none() && self.bench.is_none() {
+            self.time_of_day = (self.time_of_day + f64::from(dt) * 20.0).rem_euclid(24000.0);
         }
         if self.input.pressed(KeyCode::KeyF) {
             self.player.flying = !self.player.flying;
@@ -591,9 +635,33 @@ impl App {
         translucent.sort_by(|a, b| dist(b).total_cmp(&dist(a)));
 
         let fog_end = (self.args.view_distance * 16) as f32;
-        // Bedrock's clear-day sky, as linear RGB.
-        let sky = srgb_to_linear([0x78, 0xa7, 0xff]);
-        renderer.render(&FrameInput { view_proj, sky, fog_start: fog_end * 0.6, fog_end, opaque: &opaque, translucent: &translucent, overlay: Some((hud::HUD_MESH, hud::projection(size.width, size.height))) })?;
+        // Shadow casters: everything near the camera, in view or not.
+        let reach = f64::from(self.args.shadow_distance) + 24.0;
+        let mut casters = Vec::new();
+        if self.args.shadow_resolution > 0 {
+            for (pos, ys) in streamer.meshed_sections() {
+                let (cx, cz) = (f64::from(pos.min_block_x()) + 8.0 - cam.x, f64::from(pos.min_block_z()) + 8.0 - cam.z);
+                if cx.abs() > reach || cz.abs() > reach {
+                    continue;
+                }
+                for &y in ys {
+                    let origin = (DVec3::new(f64::from(pos.min_block_x()), f64::from(y) * 16.0, f64::from(pos.min_block_z())) - cam).as_vec3();
+                    casters.push(Draw { mesh: mesh_id(pos, y), origin });
+                }
+            }
+        }
+        renderer.render(&FrameInput {
+            view_proj,
+            camera: cam,
+            time_of_day: self.time_of_day,
+            seconds: self.started.elapsed().as_secs_f32(),
+            fog_start: fog_end * 0.7,
+            fog_end,
+            opaque: &opaque,
+            translucent: &translucent,
+            shadow_casters: &casters,
+            overlay: Some((hud::HUD_MESH, hud::projection(size.width, size.height))),
+        })?;
 
         // Headless capture: once everything in view is meshed and the
         // textures are current, save a frame and quit.
@@ -716,12 +784,6 @@ fn connect(addr: &str) -> Result<()> {
     Ok(())
 }
 
-fn srgb_to_linear(c: [u8; 3]) -> [f32; 3] {
-    c.map(|v| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    })
-}
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {

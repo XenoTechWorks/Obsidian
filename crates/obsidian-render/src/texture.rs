@@ -130,11 +130,15 @@ impl GpuTextures {
         }
         staging.destroy(ctx);
 
-        // Pixel art: nearest magnification, nearest texel within a mip and
-        // linear between mips to limit shimmer at distance.
+        // Pixel art: nearest magnification keeps texels crisp up close;
+        // trilinear + anisotropic minification keeps distant and grazing
+        // surfaces sharp without shimmering.
+        let aniso = if ctx.anisotropy { ctx.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 };
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::NEAREST)
-            .min_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::LINEAR)
+            .anisotropy_enable(ctx.anisotropy)
+            .max_anisotropy(aniso)
             .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
             .address_mode_u(vk::SamplerAddressMode::REPEAT)
             .address_mode_v(vk::SamplerAddressMode::REPEAT)

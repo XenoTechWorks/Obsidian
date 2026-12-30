@@ -8,7 +8,7 @@ Target release: Bedrock **26.71** (BDS 1.26.71.1, protocol 2259).
 | Area | Implemented | Not yet |
 |---|---|---|
 | Window and input | winit (Wayland, X11), keyboard, mouse look with pointer lock, resize | gamepad, touch, text input, key rebinding |
-| Rendering | Vulkan 1.3, swapchain recreation, depth, texture array with mips, opaque + alpha-tested + blended passes, per-block biome tints blended over 5x5, grass overlay masks, axis-rotated logs, sky + block light with smooth lighting and AO, frustum culling, fog, screenshot capture | day/night cycle, animated textures, entities, particles, UI/HUD, clouds, sky |
+| Rendering | see [rendering.md](rendering.md): HDR + 4x MSAA with alpha-to-coverage, anisotropic filtering, physically based sky (Rayleigh/Mie/ozone) with sun, moon, stars, procedural clouds, day/night cycle, sun/moon shadow maps with PCF, separate sky/block light with AO, aerial-perspective fog, water with depth absorption, waves, fresnel sky reflections and glints, swaying foliage, ACES tonemapping; biome tints blended over 5x5 | bloom, volumetric light, screen-space reflections, rain/snow, animated textures, entities, particles |
 | World model | block-state registry, Bedrock-layout paletted storage (all widths), multi-layer sub-chunks, per-sub-chunk biomes, columns, chunk map | block entities, entities, heightmaps, ticking |
 | Block geometry | cubes, crosses, liquids, and state-driven box models: slabs, stairs (with corners), fences, walls, panes/bars, carpets, snow layers, buttons, ladders, vines, torches, lanterns, candles, chests, chains, flat plants, rails, hoppers, cactus, farmland/paths and more | doors, trapdoors, fence gates, beds, signs, heads, anvils, cauldrons, bells, ...: listed as `Unsupported` in `obsidian_world::shape`, not drawn and not solid |
 | World files | read-only Mojang LevelDB (log, MANIFEST, tables, zlib/raw deflate), `level.dat`, chunk discovery, SubChunkPrefix formats 1/8/9, `Data3D` biomes | writing, legacy formats (pre-1.2.13), `Data2D` biomes, block-state upgrades for old worlds, block entities, actors |
@@ -34,10 +34,10 @@ Target release: Bedrock **26.71** (BDS 1.26.71.1, protocol 2259).
 * Every entity geometry (244 models) and animation file (542 animations) in
   the client stack parses.
 
-Performance (`--benchmark 10 --no-vsync`, RX 9060 XT, 4 mesh threads):
-engine test terrain at view distance 12, about 3,270 fps average, 0.25 ms
-median frame, 2.6 ms p99, 168 sections meshed per second while flying,
-3.4 ms per section on a worker (lighting is most of it), 67 MiB resident.
+Performance (`--benchmark 12 --no-vsync --size 1920x1080`, RX 9060 XT,
+4 mesh threads, view distance 8, 4x MSAA, 4096² shadows): about 490 fps
+average, 354 fps 1% low, 2.1 ms median frame, 2.6 ms p99; 1.6 ms per
+section meshed on a worker; 78 MiB resident.
 
 Not done: a pixel comparison with the real client. Visual checks so far are
 screenshots of the same world compared by eye; lighting, biome blending and
