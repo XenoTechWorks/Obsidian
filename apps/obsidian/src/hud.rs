@@ -60,15 +60,64 @@ impl Builder {
 
 const FULL_UV: [[u8; 2]; 4] = [[0, 0], [16, 0], [16, 16], [0, 16]];
 
-pub fn build(width: u32, height: u32, hotbar: &[BlockState], selected: usize, registry: &BlockRegistry, textures: &TextureSet) -> SectionMesh {
+/// Inventory grid size (Bedrock's creative screen is 9 wide).
+pub const INV_COLS: usize = 9;
+pub const INV_ROWS: usize = 6;
+
+/// Top-left corner and slot size of the inventory grid.
+fn inventory_grid(width: u32, height: u32) -> (f32, f32, f32) {
+    let s = gui_scale(height);
+    let slot = 18.0 * s;
+    let x = ((width as f32 - INV_COLS as f32 * slot) / 2.0).floor();
+    let y = ((height as f32 - 24.0 * s - INV_ROWS as f32 * slot) / 2.0).floor().max(s);
+    (x, y, slot)
+}
+
+/// The inventory slot (index on the page) under a window position.
+pub fn inventory_slot_at(width: u32, height: u32, px: f64, py: f64) -> Option<usize> {
+    let (x0, y0, slot) = inventory_grid(width, height);
+    let (cx, cy) = ((px as f32 - x0) / slot, (py as f32 - y0) / slot);
+    (cx >= 0.0 && cy >= 0.0 && (cx as usize) < INV_COLS && (cy as usize) < INV_ROWS).then(|| cy as usize * INV_COLS + cx as usize)
+}
+
+/// Open inventory: the items on the current page and the hovered slot.
+pub struct InventoryView<'a> {
+    pub items: &'a [BlockState],
+    pub page: usize,
+    pub pages: usize,
+    pub hover: Option<usize>,
+}
+
+pub fn build(width: u32, height: u32, hotbar: &[BlockState], selected: usize, inventory: Option<InventoryView<'_>>, registry: &BlockRegistry, textures: &TextureSet) -> SectionMesh {
     let mut b = Builder::default();
     let s = gui_scale(height);
     let (w, h) = (width as f32, height as f32);
+    if let Some(inv) = &inventory {
+        b.rect(0.0, 0.0, w, h, [0, 0, 0, 120]);
+        let (x0, y0, slot) = inventory_grid(width, height);
+        let (pw, ph) = (INV_COLS as f32 * slot, INV_ROWS as f32 * slot);
+        b.rect(x0 - 4.0 * s, y0 - 4.0 * s, pw + 8.0 * s, ph + 8.0 * s, [198, 198, 198, 235]);
+        // Page indicator: one pip per page under the grid.
+        let pip = 3.0 * s;
+        let px0 = x0 + (pw - inv.pages as f32 * (pip + s)) / 2.0;
+        for p in 0..inv.pages.min(64) {
+            let c = if p == inv.page { [40, 40, 40, 255] } else { [140, 140, 140, 255] };
+            b.rect(px0 + p as f32 * (pip + s), y0 + ph + s, pip, pip.min(2.0 * s), c);
+        }
+        for i in 0..INV_COLS * INV_ROWS {
+            let (x, y) = (x0 + (i % INV_COLS) as f32 * slot, y0 + (i / INV_COLS) as f32 * slot);
+            let bg = if inv.hover == Some(i) { [230, 230, 230, 255] } else { [139, 139, 139, 255] };
+            b.rect(x + s, y + s, slot - 2.0 * s, slot - 2.0 * s, bg);
+            if let Some(state) = inv.items.get(inv.page * INV_COLS * INV_ROWS + i) {
+                icon(&mut b, x + 2.0 * s, y + 2.0 * s, 14.0 * s, state, registry, textures);
+            }
+        }
+    }
 
-    // Crosshair.
+    // Crosshair (hidden behind the inventory).
     let (cx, cy) = ((w / 2.0).floor(), (h / 2.0).floor());
     let (arm, t) = (5.0 * s, s.max(2.0));
-    let white = [255, 255, 255, 220];
+    let white = [255, 255, 255, if inventory.is_some() { 0 } else { 220 }];
     b.rect(cx - arm, cy - t / 2.0, 2.0 * arm, t, white);
     b.rect(cx - t / 2.0, cy - arm, t, arm - t / 2.0, white);
     b.rect(cx - t / 2.0, cy + t / 2.0, t, arm - t / 2.0, white);

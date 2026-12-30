@@ -21,6 +21,7 @@ pub struct Input {
     mouse_delta: (f64, f64),
     scroll: f32,
     focused: bool,
+    cursor: (f64, f64),
 }
 
 impl Input {
@@ -58,6 +59,9 @@ impl Input {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => *y,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
             }
             WindowEvent::Focused(f) => {
                 self.focused = *f;
@@ -97,6 +101,11 @@ impl Input {
 
     pub fn mouse_delta(&self) -> (f64, f64) {
         self.mouse_delta
+    }
+
+    /// Cursor position in window pixels (when not grabbed).
+    pub fn cursor(&self) -> (f64, f64) {
+        self.cursor
     }
 
     pub fn scroll(&self) -> f32 {

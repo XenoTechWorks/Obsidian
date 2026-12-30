@@ -58,6 +58,7 @@ WORLD (pick one; default is --test-terrain):
     --world <DIR>          Open a Bedrock world folder (contains level.dat and db/), read-only
     --flat                 Bedrock's default superflat layers
     --mute                 No sound (also implied by --capture and --benchmark)
+    --inventory            Start with the inventory screen open
     --test-terrain         Engine test terrain (not Bedrock world generation)
     --seed <N>             Seed for --test-terrain [default: 1]
 
@@ -91,7 +92,8 @@ CONTROLS:
     Flying: WASD move, Space/Shift up/down, Ctrl faster, wheel changes speed.
     Walking: WASD, Space jump, Ctrl sprint.
     Left click breaks the targeted block, right click places the selected one,
-    middle click picks it; 1-9 select a block. Edits stay in memory only.
+    middle click picks it; 1-9 select a slot; E opens the inventory (wheel
+    pages, click puts a block in the selected slot). Edits stay in memory only.
     F2 screenshot.
 ";
 
@@ -106,6 +108,7 @@ struct Args {
     assets: Option<PathBuf>,
     no_assets: bool,
     mute: bool,
+    inventory: bool,
     packs: Vec<PathBuf>,
     view_distance: i32,
     pos: Option<DVec3>,
@@ -126,6 +129,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         assets: None,
         no_assets: false,
         mute: false,
+        inventory: false,
         packs: Vec::new(),
         view_distance: 8,
         pos: None,
@@ -161,6 +165,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--assets" => a.assets = Some(value()?.into()),
             "--no-assets" => a.no_assets = true,
             "--mute" => a.mute = true,
+            "--inventory" => a.inventory = true,
             "--pack" => a.packs.push(value()?.into()),
             "--view-distance" => a.view_distance = value()?.parse::<i32>()?.clamp(2, 64),
             "--pos" => {
@@ -234,10 +239,14 @@ struct App {
     hotbar: Vec<BlockState>,
     selected: usize,
     /// What the uploaded HUD mesh was built from.
-    hud_key: Option<(u32, u32, usize, Vec<BlockState>, u64)>,
+    hud_key: Option<HudKey>,
     sounds: Arc<obsidian_assets::sound::SoundTable>,
     audio: Option<audio::Audio>,
     sound_seed: u32,
+    /// Inventory screen: open, page, and the block list (built on first open).
+    inventory_open: bool,
+    inventory_page: usize,
+    inventory_items: Vec<BlockState>,
     target: Option<(BlockPos, [i32; 3])>,
     bench: Option<Bench>,
 }
@@ -253,6 +262,10 @@ fn default_hotbar() -> Vec<BlockState> {
     v
 }
 
+/// Window size, selected slot, hotbar, texture generation, and the open
+/// inventory's page and hovered slot: the HUD mesh is rebuilt when any change.
+type HudKey = (u32, u32, usize, Vec<BlockState>, u64, Option<(usize, Option<usize>)>);
+
 #[derive(Default)]
 struct Bench {
     frame_ms: Vec<f32>,
@@ -261,6 +274,23 @@ struct Bench {
 }
 
 impl App {
+    /// Every placeable block the imported pack defines (blocks.json), with
+    /// default states, in name order. Blocks Obsidian cannot draw yet and
+    /// liquids are left out. Bedrock's creative categories are not used yet.
+    fn inventory_list(&self) -> Vec<BlockState> {
+        let Some(streamer) = self.streamer.as_ref() else { return Vec::new() };
+        let registry = streamer.registry();
+        self.textures
+            .defined_blocks()
+            .into_iter()
+            .map(|n| BlockState::new(n, Vec::new()))
+            .filter(|st| {
+                let id = registry.intern(st.clone());
+                !matches!(registry.shape(id), BlockShape::Air | BlockShape::Liquid | BlockShape::Unsupported) && !self.textures.block(st.name()).placeholder
+            })
+            .collect()
+    }
+
     /// Plays a block's sound event (`break`, `place`) with Bedrock's random
     /// variant and pitch range.
     fn block_sound(sounds: &obsidian_assets::sound::SoundTable, audio: Option<&audio::Audio>, seed: &mut u32, block: &str, event: &str) {
@@ -284,6 +314,7 @@ impl App {
     fn new(args: Args) -> Result<Self> {
         let assets::Loaded { textures, biomes, sounds } = assets::load(args.assets.as_deref(), args.no_assets, &args.packs)?;
         let (pos, look) = (args.pos, args.look);
+        let start_inventory = args.inventory;
         let args_no_sound = args.mute || args.capture.is_some() || args.benchmark.is_some();
         let camera = Camera::new(pos.unwrap_or(DVec3::new(0.5, 100.0, 0.5)), look.map_or(-45.0, |l| l.0), look.map_or(25.0, |l| l.1));
         let camera_eye = camera.position;
@@ -323,6 +354,9 @@ impl App {
                 }
             },
             sound_seed: 0x2545_f491,
+            inventory_open: start_inventory,
+            inventory_page: 0,
+            inventory_items: Vec::new(),
             target: None,
             bench: args_bench.then(Bench::default),
         })
@@ -385,14 +419,44 @@ impl App {
         if self.input.pressed(KeyCode::Escape) && self.grabbed {
             self.grabbed = set_cursor_grab(&window, false);
         }
-        if self.input.mouse_pressed(MouseButton::Left) && !self.grabbed {
+        if self.input.pressed(KeyCode::KeyE) || (self.inventory_open && self.input.pressed(KeyCode::Escape)) {
+            self.inventory_open = !self.inventory_open;
+            if self.inventory_open && self.inventory_items.is_empty() {
+                self.inventory_items = self.inventory_list();
+            }
+            self.grabbed = set_cursor_grab(&window, !self.inventory_open);
+            self.input.end_frame();
+        }
+        if self.inventory_open && self.inventory_items.is_empty() {
+            self.inventory_items = self.inventory_list();
+        }
+        let size = window.inner_size();
+        let inventory_pages = self.inventory_items.len().div_ceil(hud::INV_COLS * hud::INV_ROWS).max(1);
+        let hover = if self.inventory_open {
+            let (cx, cy) = self.input.cursor();
+            hud::inventory_slot_at(size.width, size.height, cx, cy)
+        } else {
+            None
+        };
+        if self.inventory_open {
+            if self.input.scroll() != 0.0 {
+                let step = if self.input.scroll() < 0.0 { 1 } else { inventory_pages - 1 };
+                self.inventory_page = (self.inventory_page + step) % inventory_pages;
+            }
+            if self.input.mouse_pressed(MouseButton::Left)
+                && let Some(i) = hover
+                && let Some(item) = self.inventory_items.get(self.inventory_page * hud::INV_COLS * hud::INV_ROWS + i)
+            {
+                self.hotbar[self.selected] = item.clone();
+            }
+        } else if self.input.mouse_pressed(MouseButton::Left) && !self.grabbed {
             self.grabbed = set_cursor_grab(&window, true);
         }
         if self.grabbed {
             let (dx, dy) = self.input.mouse_delta();
             self.camera.look(dx as f32 * 0.12, dy as f32 * 0.12);
         }
-        if self.input.scroll() != 0.0 {
+        if self.input.scroll() != 0.0 && !self.inventory_open {
             self.speed = (self.speed * 1.2f32.powf(self.input.scroll())).clamp(1.0, 500.0);
         }
         if self.input.pressed(KeyCode::KeyF) {
@@ -415,11 +479,15 @@ impl App {
                 }
             }
         }
+        if self.inventory_open {
+            wish = Vec3::ZERO;
+            flat = Vec3::ZERO;
+        }
         if self.bench.is_some() {
             wish = forward;
         }
         let edit_click = (self.grabbed && self.input.mouse_pressed(MouseButton::Left), self.grabbed && self.input.mouse_pressed(MouseButton::Right), self.grabbed && self.input.mouse_pressed(MouseButton::Middle));
-        let (jump, sprint) = (self.input.held(KeyCode::Space), self.input.held(KeyCode::ControlLeft));
+        let (jump, sprint) = (self.input.held(KeyCode::Space) && !self.inventory_open, self.input.held(KeyCode::ControlLeft));
         if self.player.flying && wish != Vec3::ZERO {
             let boost = if sprint { 4.0 } else { 1.0 };
             self.camera.position += (wish.normalize() * self.speed * boost * dt).as_dvec3();
@@ -491,10 +559,11 @@ impl App {
         }
 
         // Visible sections.
-        let size = window.inner_size();
-        let hud_key = (size.width, size.height, self.selected, self.hotbar.clone(), generation);
+        let inv_state = self.inventory_open.then_some((self.inventory_page, hover));
+        let hud_key = (size.width, size.height, self.selected, self.hotbar.clone(), generation, inv_state);
         if self.hud_key.as_ref() != Some(&hud_key) {
-            let mesh = hud::build(size.width, size.height, &self.hotbar, self.selected, &registry, &self.textures);
+            let view = self.inventory_open.then(|| hud::InventoryView { items: &self.inventory_items, page: self.inventory_page, pages: inventory_pages, hover });
+            let mesh = hud::build(size.width, size.height, &self.hotbar, self.selected, view, &registry, &self.textures);
             renderer.upload_mesh(hud::HUD_MESH, &mesh)?;
             self.hud_key = Some(hud_key);
         }
