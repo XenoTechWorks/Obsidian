@@ -153,7 +153,7 @@ fn icon(b: &mut Builder, x: f32, y: f32, size: f32, state: &BlockState, registry
     // Union of the model boxes, in 1/16 block units.
     let boxes = registry.boxes(id);
     let (mut lo, mut hi) = ([0u8; 3], [16u8; 3]);
-    if matches!(shape, BlockShape::Boxes | BlockShape::Fence | BlockShape::Wall | BlockShape::Pane) && !boxes.is_empty() {
+    if matches!(shape, BlockShape::Boxes | BlockShape::Door | BlockShape::Fence | BlockShape::Wall | BlockShape::Pane) && !boxes.is_empty() {
         lo = [16; 3];
         hi = [0; 3];
         for bx in &boxes {

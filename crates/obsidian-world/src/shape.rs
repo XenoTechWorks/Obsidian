@@ -33,6 +33,8 @@ pub enum BlockShape {
     Wall,
     /// Glass panes and iron bars: thin post plus arms toward neighbours.
     Pane,
+    /// Door half: its boxes depend on the other half ([`door_boxes`]).
+    Door,
     /// Geometry not implemented yet.
     Unsupported,
 }
@@ -49,18 +51,81 @@ impl BlockShape {
     }
 }
 
+/// Texture slots: which of the block's six face textures (`blocks.json`
+/// `up`, `down`, `north`, ...) a model box uses on all its faces.
+pub mod slot {
+    pub const UP: u8 = 1;
+    pub const DOWN: u8 = 2;
+    pub const NORTH: u8 = 3;
+    pub const SOUTH: u8 = 4;
+    pub const EAST: u8 = 5;
+    pub const WEST: u8 = 6;
+}
+
 /// Axis-aligned box in 1/16 block units, `min <= max`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Aabb {
     pub min: [u8; 3],
     pub max: [u8; 3],
+    /// 0: each face takes the block's texture for that face; otherwise a
+    /// [`slot`] used on the box's side faces.
+    pub tex: u8,
+    /// The same for the top and bottom faces.
+    pub cap: u8,
+    /// [`Aabb::GHOST`], [`Aabb::MIRROR`].
+    pub flags: u8,
+    /// Texture origin (u, v) of the side faces and of the top/bottom faces,
+    /// for textures that pack several parts (lantern, candle, end rod).
+    /// `None`: texture coordinates are the box's position in the block.
+    pub uv: Option<[u8; 4]>,
+    /// Set by [`attached`]: 1 + the `facing_direction` the box was turned
+    /// to from its upright model, so packed textures stay on the right
+    /// faces ([`Aabb::model_point`]).
+    pub tilt: u8,
 }
 
 impl Aabb {
-    pub const FULL: Aabb = Aabb { min: [0; 3], max: [16; 3] };
+    pub const FULL: Aabb = Aabb::new(0, 0, 0, 16, 16, 16);
+    /// Drawn but not solid (torch, lever handle, redstone dust).
+    pub const GHOST: u8 = 1;
+    /// Texture mirrored horizontally (door hinges).
+    pub const MIRROR: u8 = 2;
+    /// Tinted with the biome's water colour (cauldron water).
+    pub const WATER: u8 = 4;
 
     pub const fn new(x0: u8, y0: u8, z0: u8, x1: u8, y1: u8, z1: u8) -> Self {
-        Aabb { min: [x0, y0, z0], max: [x1, y1, z1] }
+        Aabb { min: [x0, y0, z0], max: [x1, y1, z1], tex: 0, cap: 0, flags: 0, uv: None, tilt: 0 }
+    }
+
+    /// One texture slot on every face.
+    pub const fn with_tex(self, slot: u8) -> Self {
+        Aabb { tex: slot, cap: slot, ..self }
+    }
+
+    /// Texture slots for the sides and for the top/bottom.
+    pub const fn with_slots(self, side: u8, cap: u8) -> Self {
+        Aabb { tex: side, cap, ..self }
+    }
+
+    /// Texture origins: sides at (su, sv), top/bottom at (tu, tv).
+    pub const fn with_uv(self, su: u8, sv: u8, tu: u8, tv: u8) -> Self {
+        Aabb { uv: Some([su, sv, tu, tv]), ..self }
+    }
+
+    pub const fn ghost(self) -> Self {
+        Aabb { flags: self.flags | Aabb::GHOST, ..self }
+    }
+
+    pub const fn mirrored(self, on: bool) -> Self {
+        if on { Aabb { flags: self.flags | Aabb::MIRROR, ..self } } else { self }
+    }
+
+    pub fn is_ghost(&self) -> bool {
+        self.flags & Aabb::GHOST != 0
+    }
+
+    pub fn is_mirrored(&self) -> bool {
+        self.flags & Aabb::MIRROR != 0
     }
 
     /// Rotates about the vertical axis by quarter turns (clockwise seen from above).
@@ -68,13 +133,45 @@ impl Aabb {
         let mut b = self;
         for _ in 0..quarters % 4 {
             // (x, z) -> (16 - z, x)
-            b = Aabb { min: [16 - b.max[2], b.min[1], b.min[0]], max: [16 - b.min[2], b.max[1], b.max[0]] };
+            b = Aabb { min: [16 - b.max[2], b.min[1], b.min[0]], max: [16 - b.min[2], b.max[1], b.max[0]], ..b };
         }
         b
     }
 
     pub fn flip_y(self) -> Self {
-        Aabb { min: [self.min[0], 16 - self.max[1], self.min[2]], max: [self.max[0], 16 - self.min[1], self.max[2]] }
+        Aabb { min: [self.min[0], 16 - self.max[1], self.min[2]], max: [self.max[0], 16 - self.min[1], self.max[2]], ..self }
+    }
+
+    /// A point of the placed box (1/16 units) back in the upright model's
+    /// frame: the inverse of [`attached`].
+    pub fn model_point(&self, p: [u8; 3]) -> [u8; 3] {
+        let [x, y, z] = p;
+        match self.tilt {
+            1 => [x, 16 - y, z],
+            3 => [x, 16 - z, y],
+            4 => [x, z, y],
+            5 => [z, 16 - x, y],
+            6 => [z, x, y],
+            _ => p,
+        }
+    }
+
+    /// A direction of the placed box in the upright model's frame.
+    pub fn model_dir(&self, d: [i32; 3]) -> [i32; 3] {
+        let [x, y, z] = d;
+        match self.tilt {
+            1 => [x, -y, z],
+            3 => [x, -z, y],
+            4 => [x, z, y],
+            5 => [z, -x, y],
+            6 => [z, x, y],
+            _ => d,
+        }
+    }
+
+    /// Moves down by `d` (fence gates in walls).
+    pub fn lower(self, d: u8) -> Self {
+        Aabb { min: [self.min[0], self.min[1] - d, self.min[2]], max: [self.max[0], self.max[1] - d, self.max[2]], ..self }
     }
 
     pub fn is_plane(&self) -> bool {
@@ -146,7 +243,8 @@ fn attached(facing: i32, b: Aabb) -> Aabb {
     // `b` is given as attached to the floor (facing up).
     let [x0, y0, z0] = b.min;
     let [x1, y1, z1] = b.max;
-    match facing {
+    let keep = |n: Aabb| Aabb { min: n.min, max: n.max, tilt: facing.clamp(0, 5) as u8 + 1, ..b };
+    keep(match facing {
         0 => b.flip_y(),
         // Facing north: on the south wall; the box's height becomes depth.
         2 => Aabb::new(x0, z0, 16 - y1, x1, z1, 16 - y0),
@@ -154,7 +252,7 @@ fn attached(facing: i32, b: Aabb) -> Aabb {
         4 => Aabb::new(16 - y1, z0, x0, 16 - y0, z1, x1),
         5 => Aabb::new(y0, z0, x0, y1, z1, x1),
         _ => Aabb::new(x0, y0, z0, x1, y1, z1),
-    }
+    })
 }
 
 /// Stairs. `weirdo_direction` 0..3 = east, west, south, north (the side
@@ -182,6 +280,165 @@ fn stairs(s: &BlockState) -> Vec<Aabb> {
     };
     boxes.extend_from_slice(upper);
     boxes.into_iter().map(|b| b.rotate_y(q)).map(|b| if upside { b.flip_y() } else { b }).collect()
+}
+
+fn flag(s: &BlockState, k: &str) -> bool {
+    int(s, k) == Some(1)
+}
+
+/// Door boxes. Bedrock keeps the direction and `open_bit` in the lower half
+/// and `door_hinge_bit` in the upper half (the other half's copies keep
+/// defaults), so a half needs its partner (`other`: the block below an upper
+/// half, above a lower half). Closed, cardinal_direction north, east, south,
+/// west puts the panel on the east, south, west, north edge; open, it swings
+/// to the side given by the hinge (measured on BDS 1.26.71 by dropping
+/// armor stands onto doors). `up`/`down` in blocks.json name the lower
+/// half's texture, `side` the upper half's.
+pub fn door_boxes(own: &BlockState, other: Option<&BlockState>) -> Vec<Aabb> {
+    let upper = flag(own, "upper_block_bit");
+    let partner = other.filter(|o| o.name() == own.name() && flag(o, "upper_block_bit") != upper);
+    let (lower_half, upper_half) = match (upper, partner) {
+        (true, Some(p)) => (p, own),
+        (false, Some(p)) => (own, p),
+        _ => (own, own),
+    };
+    door(lower_half, upper_half, upper)
+}
+
+fn door(lower: &BlockState, upper_half: &BlockState, upper: bool) -> Vec<Aabb> {
+    // The way the door faces: a quarter turn anticlockwise from the state.
+    let facing = (quarters(string(lower, "minecraft:cardinal_direction").unwrap_or("east")) + 3) % 4;
+    let open = flag(lower, "open_bit");
+    let right = flag(upper_half, "door_hinge_bit");
+    // Facing north: closed on the south edge; open swings to the hinge side.
+    let b = match (open, right) {
+        (false, _) => Aabb::new(0, 0, 13, 16, 16, 16),
+        (true, false) => Aabb::new(0, 0, 0, 3, 16, 16),
+        (true, true) => Aabb::new(13, 0, 0, 16, 16, 16),
+    };
+    let slot = if upper { slot::NORTH } else { slot::UP };
+    vec![b.rotate_y(facing).with_tex(slot).mirrored(right != open)]
+}
+
+/// Trapdoors: open, the panel stands on the west, east, north or south
+/// edge for `direction` 0..3 (measured on BDS 1.26.71 by dropping armor
+/// stands onto them).
+fn trapdoor(s: &BlockState) -> Vec<Aabb> {
+    let q = [1, 3, 2, 0][int(s, "direction").unwrap_or(0).clamp(0, 3) as usize];
+    let b = if flag(s, "open_bit") {
+        Aabb::new(0, 0, 13, 16, 16, 16).rotate_y(q)
+    } else if flag(s, "upside_down_bit") {
+        Aabb::new(0, 13, 0, 16, 16, 16)
+    } else {
+        Aabb::new(0, 0, 0, 16, 3, 16)
+    };
+    vec![b]
+}
+
+/// Fence gates: posts at both ends, two leaves that swing out toward the
+/// facing when open; 3 lower when joined to walls.
+fn fence_gate(s: &BlockState) -> Vec<Aabb> {
+    let q = quarters(string(s, "minecraft:cardinal_direction").unwrap_or("south"));
+    let mut v = vec![Aabb::new(0, 5, 7, 2, 16, 9), Aabb::new(14, 5, 7, 16, 16, 9)];
+    if flag(s, "open_bit") {
+        for x in [0, 14] {
+            v.extend([Aabb::new(x, 6, 1, x + 2, 15, 3), Aabb::new(x, 6, 3, x + 2, 9, 7), Aabb::new(x, 12, 3, x + 2, 15, 7)]);
+        }
+    } else {
+        v.extend([
+            Aabb::new(6, 6, 7, 8, 15, 9),
+            Aabb::new(8, 6, 7, 10, 15, 9),
+            Aabb::new(2, 6, 7, 6, 9, 9),
+            Aabb::new(2, 12, 7, 6, 15, 9),
+            Aabb::new(10, 6, 7, 14, 9, 9),
+            Aabb::new(10, 12, 7, 14, 15, 9),
+        ]);
+    }
+    let low = if flag(s, "in_wall_bit") { 3 } else { 0 };
+    v.into_iter().map(|b| b.lower(low).rotate_y(q)).collect()
+}
+
+/// Levers: a cobblestone base (the `east` texture slot) and the handle,
+/// drawn upright in three steps leaning toward the on or off side.
+fn lever(s: &BlockState) -> Vec<Aabb> {
+    let dir = string(s, "lever_direction").unwrap_or("up_north_south");
+    let on = flag(s, "open_bit");
+    // Model on the floor, base long along z, handle leaning north when on.
+    let mut v = vec![Aabb::new(5, 0, 4, 11, 3, 12).with_tex(slot::EAST)];
+    let lean: [i8; 3] = if on { [0, -1, -2] } else { [0, 1, 2] };
+    for (i, d) in lean.iter().enumerate() {
+        let z = (7 + d) as u8;
+        let y = 3 + 3 * i as u8;
+        v.push(Aabb::new(7, y, z, 9, y + 3, z + 2).with_tex(slot::UP).with_uv(7, 6 + 3 * (2 - i as u8), 7, 6).ghost());
+    }
+    let (face, q) = match dir {
+        "up_north_south" => (1, 0),
+        "up_east_west" => (1, 1),
+        "down_north_south" => (0, 0),
+        "down_east_west" => (0, 1),
+        "north" => (2, 0),
+        "south" => (3, 0),
+        "west" => (4, 0),
+        "east" => (5, 0),
+        _ => (1, 0),
+    };
+    v.into_iter().map(|b| attached(face, b.rotate_y(q))).collect()
+}
+
+/// Cauldron: four walls on legs; the liquid surface at its fill level.
+fn cauldron(s: &BlockState) -> Vec<Aabb> {
+    use slot::*;
+    let wall = |b: Aabb| b.with_slots(NORTH, UP);
+    let mut v = vec![
+        wall(Aabb::new(0, 3, 0, 2, 16, 16)),
+        wall(Aabb::new(14, 3, 0, 16, 16, 16)),
+        wall(Aabb::new(2, 3, 0, 14, 16, 2)),
+        wall(Aabb::new(2, 3, 14, 14, 16, 16)),
+        Aabb::new(2, 3, 2, 14, 4, 14).with_slots(SOUTH, SOUTH),
+    ];
+    for (x, z) in [(0, 0), (12, 0), (0, 12), (12, 12)] {
+        v.push(Aabb::new(x, 0, z, x + 4, 3, z + 4).with_slots(NORTH, DOWN));
+    }
+    let level = int(s, "fill_level").unwrap_or(0).clamp(0, 6) as u8;
+    if level > 0 && string(s, "cauldron_liquid").unwrap_or("water") == "water" {
+        let y = 4 + level * 2 - level / 3;
+        v.push(Aabb { flags: Aabb::GHOST | Aabb::WATER, ..Aabb::new(2, y, 2, 14, y, 14).with_tex(WEST) });
+    }
+    v
+}
+
+/// Anvils: base, neck and a top long along the facing axis.
+fn anvil(s: &BlockState) -> Vec<Aabb> {
+    let q = quarters(string(s, "minecraft:cardinal_direction").unwrap_or("south"));
+    use slot::*;
+    let body = |b: Aabb| b.with_slots(NORTH, NORTH);
+    [
+        body(Aabb::new(2, 0, 2, 14, 4, 14)),
+        body(Aabb::new(4, 4, 3, 12, 5, 13)),
+        body(Aabb::new(6, 5, 4, 10, 10, 12)),
+        Aabb::new(3, 10, 0, 13, 16, 16).with_slots(NORTH, UP),
+    ]
+    .into_iter()
+    .map(|b| b.rotate_y(q))
+    .collect()
+}
+
+/// Chorus plant: a core and arms toward its connections.
+fn chorus_plant(s: &BlockState) -> Vec<Aabb> {
+    let mut v = vec![Aabb::new(4, 4, 4, 12, 12, 12)];
+    let c = |d: &str| flag(s, &format!("minecraft:connection_{d}")) || flag(s, &format!("connection_{d}"));
+    if c("up") {
+        v.push(Aabb::new(4, 12, 4, 12, 16, 12));
+    }
+    if c("down") {
+        v.push(Aabb::new(4, 0, 4, 12, 4, 12));
+    }
+    for (i, d) in ["north", "east", "south", "west"].iter().enumerate() {
+        if c(d) {
+            v.push(Aabb::new(4, 4, 0, 12, 12, 4).rotate_y(i as u8));
+        }
+    }
+    v
 }
 
 /// The shape and, for [`BlockShape::Boxes`], the boxes of a block state.
@@ -271,7 +528,7 @@ pub fn model_of(state: &BlockState) -> (BlockShape, Vec<Aabb>) {
     if name.ends_with("lantern") && name != "sea_lantern" && name != "jack_o_lantern" {
         let hanging = int(s, "hanging").unwrap_or(0) == 1;
         let y = u8::from(hanging);
-        return boxes(vec![Aabb::new(5, y, 5, 11, y + 7, 11), Aabb::new(6, y + 7, 6, 10, y + 9, 10)]);
+        return boxes(vec![Aabb::new(5, y, 5, 11, y + 7, 11).with_uv(0, 2, 0, 9), Aabb::new(6, y + 7, 6, 10, y + 9, 10).with_uv(1, 0, 1, 10)]);
     }
     if name == "flower_pot" {
         return boxes(vec![Aabb::new(5, 0, 5, 11, 6, 11)]);
@@ -279,7 +536,7 @@ pub fn model_of(state: &BlockState) -> (BlockShape, Vec<Aabb>) {
     if name.ends_with("candle") {
         let n = int(s, "candles").unwrap_or(0).clamp(0, 3) as usize + 1;
         const SPOTS: [(u8, u8); 4] = [(7, 7), (5, 9), (9, 5), (9, 10)];
-        return boxes(SPOTS[..n].iter().map(|&(x, z)| Aabb::new(x, 0, z, x + 2, 6, z + 2)).collect());
+        return boxes(SPOTS[..n].iter().map(|&(x, z)| Aabb::new(x, 0, z, x + 2, 6, z + 2).with_uv(0, 8, 0, 6)).collect());
     }
     if name.ends_with("chest") {
         return boxes(vec![Aabb::new(1, 0, 1, 15, 14, 15)]);
@@ -308,8 +565,14 @@ pub fn model_of(state: &BlockState) -> (BlockShape, Vec<Aabb>) {
     if name == "hopper" {
         return boxes(vec![Aabb::new(0, 10, 0, 16, 16, 16), Aabb::new(4, 4, 4, 12, 10, 12), Aabb::new(6, 0, 6, 10, 4, 10)]);
     }
-    if name == "end_rod" || name == "lightning_rod" || name.ends_with("_lightning_rod") {
-        return boxes(vec![Aabb::new(7, 0, 7, 9, 16, 9)]);
+    if name == "end_rod" {
+        // facing_direction is where the rod points; the base is on the other end.
+        let f = int(s, "facing_direction").unwrap_or(1);
+        return boxes([Aabb::new(6, 0, 6, 10, 1, 10).with_uv(2, 6, 2, 2), Aabb::new(7, 1, 7, 9, 16, 9).with_uv(0, 0, 2, 0)].into_iter().map(|b| attached(f, b)).collect());
+    }
+    if name == "lightning_rod" || name.ends_with("_lightning_rod") {
+        let f = int(s, "facing_direction").unwrap_or(1);
+        return boxes(vec![attached(f, Aabb::new(7, 0, 7, 9, 16, 9))]);
     }
     if name.ends_with("chain") {
         // Two crossed planes along the chain's axis.
@@ -325,11 +588,112 @@ pub fn model_of(state: &BlockState) -> (BlockShape, Vec<Aabb>) {
     if matches!(name, "leaf_litter" | "pink_petals" | "wildflowers" | "waterlily" | "lily_pad") || name.ends_with("_rail") || name == "rail" {
         return boxes(vec![Aabb::new(0, 1, 0, 16, 1, 16)]);
     }
+    if name.ends_with("_door") && !name.ends_with("trapdoor") {
+        return (BlockShape::Door, door(s, s, flag(s, "upper_block_bit")));
+    }
+    if name.ends_with("trapdoor") {
+        return boxes(trapdoor(s));
+    }
+    if is_fence_gate(s) {
+        return boxes(fence_gate(s));
+    }
+    if name == "lever" {
+        return boxes(lever(s));
+    }
+    if name == "cauldron" {
+        return boxes(cauldron(s));
+    }
+    if name.ends_with("anvil") {
+        return boxes(anvil(s));
+    }
+    if name == "chorus_plant" {
+        return boxes(chorus_plant(s));
+    }
+    if matches!(name, "glow_lichen" | "sculk_vein" | "resin_clump") {
+        // multi_face_direction_bits: down, up, north, south, west, east.
+        let bits = int(s, "multi_face_direction_bits").unwrap_or(0);
+        let faces = [
+            Aabb::new(0, 1, 0, 16, 1, 16),
+            Aabb::new(0, 15, 0, 16, 15, 16),
+            Aabb::new(0, 0, 1, 16, 16, 1),
+            Aabb::new(0, 0, 15, 16, 16, 15),
+            Aabb::new(1, 0, 0, 1, 16, 16),
+            Aabb::new(15, 0, 0, 15, 16, 16),
+        ];
+        return boxes(faces.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, b)| b.ghost()).collect());
+    }
+    if name == "end_portal_frame" {
+        return boxes(vec![Aabb::new(0, 0, 0, 16, 13, 16)]);
+    }
+    if name == "composter" {
+        use slot::*;
+        let mut v = vec![Aabb::new(0, 0, 0, 16, 2, 16).with_slots(NORTH, DOWN)];
+        for b in [Aabb::new(0, 2, 0, 2, 16, 16), Aabb::new(14, 2, 0, 16, 16, 16), Aabb::new(2, 2, 0, 14, 16, 2), Aabb::new(2, 2, 14, 14, 16, 16)] {
+            v.push(b.with_slots(NORTH, UP));
+        }
+        return boxes(v);
+    }
+    if name == "dragon_egg" {
+        // A rounded egg from stacked layers.
+        let layers = [(6, 15, 16), (5, 14, 15), (4, 13, 14), (3, 11, 13), (2, 8, 11), (1, 3, 8), (2, 1, 3), (3, 0, 1)];
+        return boxes(layers.iter().map(|&(a, y0, y1)| Aabb::new(a, y1.min(y0), a, 16 - a, y1.max(y0), 16 - a)).collect());
+    }
     let full_block_family = ["_planks", "_block", "_log", "_wood", "_mosaic", "_bricks"].iter().any(|e| name.ends_with(e));
     if !full_block_family && NON_CUBE_FRAGMENTS.iter().any(|f| name.contains(f)) {
         return (BlockShape::Unsupported, vec![]);
     }
     (BlockShape::Cube, vec![])
+}
+
+/// Fences connect to fence gates.
+pub fn is_fence_gate(state: &BlockState) -> bool {
+    let name = state.name().strip_prefix("minecraft:").unwrap_or(state.name());
+    name == "fence_gate" || name.ends_with("_fence_gate")
+}
+
+/// Blocks you walk through although they are drawn with boxes.
+fn passable(name: &str) -> bool {
+    (name.contains("torch") && !name.contains("torchflower"))
+        || name.ends_with("_button")
+        || name.ends_with("pressure_plate")
+        || name == "lever"
+        || name.ends_with("_rail")
+        || name == "rail"
+}
+
+/// Solid boxes for collision, in 1/16 block units (may reach above the
+/// block: fences, walls and closed fence gates are 1.5 blocks tall to jump
+/// over, as in Bedrock). `connect` is [north, east, south, west] for
+/// fences, walls and panes.
+pub fn collision_of(state: &BlockState, connect: [bool; 4]) -> Vec<Aabb> {
+    let name = state.name().strip_prefix("minecraft:").unwrap_or(state.name());
+    let (shape, boxes) = model_of(state);
+    match shape {
+        BlockShape::Cube | BlockShape::CutoutCube | BlockShape::TranslucentCube => vec![Aabb::FULL],
+        BlockShape::Fence => {
+            let mut v = vec![Aabb::new(6, 0, 6, 10, 24, 10)];
+            v.extend(connect.iter().enumerate().filter(|c| *c.1).map(|(i, _)| Aabb::new(6, 0, 0, 10, 24, 6).rotate_y(i as u8)));
+            v
+        }
+        BlockShape::Wall => {
+            let mut v = vec![Aabb::new(4, 0, 4, 12, 24, 12)];
+            v.extend(connect.iter().enumerate().filter(|c| *c.1).map(|(i, _)| Aabb::new(5, 0, 0, 11, 24, 4).rotate_y(i as u8)));
+            v
+        }
+        BlockShape::Pane => pane_boxes(connect),
+        BlockShape::Boxes if is_fence_gate(state) => {
+            if flag(state, "open_bit") {
+                vec![]
+            } else {
+                let q = quarters(string(state, "minecraft:cardinal_direction").unwrap_or("south"));
+                vec![Aabb::new(0, 0, 6, 16, 24, 10).rotate_y(q)]
+            }
+        }
+        BlockShape::Boxes if passable(name) => vec![],
+        BlockShape::Door => boxes.into_iter().map(|b| Aabb::new(b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2])).collect(),
+        BlockShape::Boxes => boxes.into_iter().filter(|b| !b.is_plane() && !b.is_ghost()).map(|b| Aabb::new(b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2])).collect(),
+        _ => vec![],
+    }
 }
 
 /// Classifies a block state (see [`model_of`]).
@@ -414,7 +778,10 @@ mod tests {
         assert_eq!(s("minecraft:water"), BlockShape::Liquid);
         assert_eq!(s("minecraft:oak_stairs"), BlockShape::Boxes);
         assert_eq!(s("minecraft:oak_fence"), BlockShape::Fence);
-        assert_eq!(s("minecraft:oak_fence_gate"), BlockShape::Unsupported);
+        assert_eq!(s("minecraft:fence_gate"), BlockShape::Boxes);
+        assert_eq!(s("minecraft:spruce_door"), BlockShape::Door);
+        assert_eq!(s("minecraft:iron_trapdoor"), BlockShape::Boxes);
+        assert_eq!(s("minecraft:standing_sign"), BlockShape::Unsupported);
         assert_eq!(s("minecraft:cobblestone_wall"), BlockShape::Wall);
         assert_eq!(s("minecraft:glass_pane"), BlockShape::Pane);
         assert_eq!(s("minecraft:bamboo_planks"), BlockShape::Cube);
@@ -439,6 +806,50 @@ mod tests {
         let north_up = model_of(&st("minecraft:oak_stairs", vec![("weirdo_direction", StateValue::Int(3)), ("upside_down_bit", StateValue::Byte(1))])).1;
         assert_eq!(north_up[0], Aabb::new(0, 8, 0, 16, 16, 16));
         assert_eq!(north_up[1], Aabb::new(0, 0, 0, 16, 8, 8));
+    }
+
+    /// Shapes measured on BDS 1.26.71 (armor stands dropped on each edge).
+    #[test]
+    fn doors_and_trapdoors_match_the_reference_server() {
+        let door = |dir: &str, open: u8, hinge: u8| {
+            let lower = st("minecraft:wooden_door", vec![("minecraft:cardinal_direction", StateValue::String(dir.into())), ("open_bit", StateValue::Byte(open)), ("upper_block_bit", StateValue::Byte(0)), ("door_hinge_bit", StateValue::Byte(0))]);
+            // The upper half keeps a default direction and the real hinge.
+            let upper = st("minecraft:wooden_door", vec![("minecraft:cardinal_direction", StateValue::String("east".into())), ("open_bit", StateValue::Byte(0)), ("upper_block_bit", StateValue::Byte(1)), ("door_hinge_bit", StateValue::Byte(hinge))]);
+            let b = door_boxes(&upper, Some(&lower))[0];
+            assert_eq!(b, door_boxes(&lower, Some(&upper))[0].with_tex(slot::NORTH).mirrored(b.is_mirrored()), "halves agree");
+            (b.min, b.max)
+        };
+        const E: ([u8; 3], [u8; 3]) = ([13, 0, 0], [16, 16, 16]);
+        const S: ([u8; 3], [u8; 3]) = ([0, 0, 13], [16, 16, 16]);
+        const W: ([u8; 3], [u8; 3]) = ([0, 0, 0], [3, 16, 16]);
+        const N: ([u8; 3], [u8; 3]) = ([0, 0, 0], [16, 16, 3]);
+        assert_eq!(door("north", 0, 0), E);
+        assert_eq!(door("east", 0, 0), S);
+        assert_eq!(door("south", 0, 0), W);
+        assert_eq!(door("west", 0, 0), N);
+        assert_eq!(door("north", 1, 0), S);
+        assert_eq!(door("north", 0, 1), E);
+        assert_eq!(door("north", 1, 1), N);
+        for (d, edge) in [(0, W), (1, E), (2, N), (3, S)] {
+            let t = model_of(&st("minecraft:trapdoor", vec![("direction", StateValue::Int(d)), ("open_bit", StateValue::Byte(1)), ("upside_down_bit", StateValue::Byte(0))])).1[0];
+            assert_eq!((t.min, t.max), edge, "trapdoor direction {d}");
+        }
+        // Fence gates block across their facing axis; anvils lie along it.
+        let gate = collision_of(&st("minecraft:fence_gate", vec![("minecraft:cardinal_direction", StateValue::String("north".into())), ("open_bit", StateValue::Byte(0)), ("in_wall_bit", StateValue::Byte(0))]), [false; 4]);
+        assert_eq!((gate[0].min, gate[0].max), ([0, 0, 6], [16, 24, 10]));
+        let anvil = model_of(&st("minecraft:anvil", vec![("minecraft:cardinal_direction", StateValue::String("north".into()))])).1;
+        assert_eq!((anvil[3].min[2], anvil[3].max[2]), (0, 16));
+    }
+
+    #[test]
+    fn attached_boxes_map_back_to_the_model() {
+        let b = Aabb::new(7, 1, 6, 9, 16, 10);
+        for f in 0..6 {
+            let a = attached(f, b);
+            let (p, q) = (a.model_point(a.min), a.model_point(a.max));
+            let back = Aabb::new(p[0].min(q[0]), p[1].min(q[1]), p[2].min(q[2]), p[0].max(q[0]), p[1].max(q[1]), p[2].max(q[2]));
+            assert_eq!((back.min, back.max), (b.min, b.max), "facing {f}");
+        }
     }
 
     #[test]

@@ -7,14 +7,16 @@
 //! measured against Bedrock frame by frame, and there is no server
 //! reconciliation yet (no networking).
 //!
-//! Collision uses each block's model boxes ([`obsidian_world::shape`]).
-//! Blocks with no model yet (`Unsupported`) are not solid.
+//! Collision uses [`obsidian_world::shape::collision_of`]: the model boxes,
+//! except for blocks Bedrock lets you walk through (torches, buttons,
+//! levers...) and the 1.5-block fences, walls and fence gates. Blocks with
+//! no model yet (`Unsupported`) are not solid.
 
 use std::collections::HashMap;
 
 use glam::{DVec3, Vec3};
 use obsidian_core::BlockPos;
-use obsidian_world::shape::{Aabb, BlockShape};
+use obsidian_world::shape::{self, Aabb, BlockShape};
 use obsidian_world::{BlockId, BlockRegistry, ChunkMap};
 
 pub const TICK: f64 = 1.0 / 20.0;
@@ -51,17 +53,40 @@ impl<'a> Collision<'a> {
         Self { registry, cache: HashMap::new() }
     }
 
+    /// Collision boxes of a block that does not connect to neighbours.
     pub fn boxes(&mut self, id: BlockId) -> &[Aabb] {
         let registry = self.registry;
-        self.cache.entry(id).or_insert_with(|| match registry.shape(id) {
-            BlockShape::Cube | BlockShape::CutoutCube | BlockShape::TranslucentCube => vec![Aabb::FULL],
-            BlockShape::Boxes => registry.boxes(id).into_iter().filter(|b| !b.is_plane()).collect(),
-            // Fences and walls are 1.5 blocks tall to jump over, as in Bedrock.
-            BlockShape::Fence => vec![Aabb::new(6, 0, 6, 10, 24, 10)],
-            BlockShape::Wall => vec![Aabb::new(4, 0, 4, 12, 24, 12)],
-            BlockShape::Pane => vec![Aabb::new(7, 0, 7, 9, 16, 9)],
-            _ => Vec::new(),
-        })
+        self.cache.entry(id).or_insert_with(|| registry.with_state(id, |s| shape::collision_of(s, [false; 4])).unwrap_or_default())
+    }
+
+    /// Collision boxes at a position: fences, walls and panes reach toward
+    /// the neighbours they connect to.
+    fn boxes_at(&mut self, map: &ChunkMap, id: BlockId, x: i32, y: i32, z: i32) -> Vec<Aabb> {
+        let registry = self.registry;
+        let own = registry.shape(id);
+        if own == BlockShape::Door {
+            return registry
+                .with_state(id, |s| {
+                    let dy = if matches!(s.state("upper_block_bit"), Some(obsidian_world::StateValue::Byte(1))) { -1 } else { 1 };
+                    let other = registry.state(map.block(BlockPos::new(x, y + dy, z)));
+                    shape::door_boxes(s, other.as_ref()).into_iter().map(|b| Aabb::new(b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2])).collect()
+                })
+                .unwrap_or_default();
+        }
+        if !own.connects() {
+            return self.boxes(id).to_vec();
+        }
+        let connect = [(0, -1), (1, 0), (0, 1), (-1, 0)].map(|(dx, dz)| {
+            let nid = map.block(BlockPos::new(x + dx, y, z + dz));
+            let n = registry.shape(nid);
+            n == BlockShape::Cube
+                || if own == BlockShape::Fence {
+                    n == BlockShape::Fence || registry.with_state(nid, shape::is_fence_gate).unwrap_or(false)
+                } else {
+                    matches!(n, BlockShape::Wall | BlockShape::Pane)
+                }
+        });
+        registry.with_state(id, |s| shape::collision_of(s, connect)).unwrap_or_default()
     }
 
     fn solids(&mut self, map: &ChunkMap, area: Box3) -> Vec<Box3> {
@@ -75,7 +100,7 @@ impl<'a> Collision<'a> {
                         continue;
                     }
                     let base = DVec3::new(f64::from(x), f64::from(y), f64::from(z));
-                    for b in self.boxes(id) {
+                    for b in self.boxes_at(map, id, x, y, z) {
                         let min = base + DVec3::new(b.min[0].into(), b.min[1].into(), b.min[2].into()) / 16.0;
                         let max = base + DVec3::new(b.max[0].into(), b.max[1].into(), b.max[2].into()) / 16.0;
                         out.push(Box3 { min, max });

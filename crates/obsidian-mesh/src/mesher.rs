@@ -221,7 +221,7 @@ impl Cache<'_> {
             tex,
             liquid_family,
             occludes,
-            blend: ((cube || matches!(shape, BlockShape::Boxes | BlockShape::Pane)) && material == Material::Blend) || liquid_family == 1,
+            blend: ((cube || matches!(shape, BlockShape::Boxes | BlockShape::Door | BlockShape::Pane)) && material == Material::Blend) || liquid_family == 1,
             axis,
             opacity,
             emit,
@@ -383,15 +383,23 @@ pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, t
                             target.cube_face(x, y, z, f, &info, tint, [c; 4], top, alpha);
                         }
                     }
-                    BlockShape::Boxes | BlockShape::Fence | BlockShape::Wall | BlockShape::Pane => {
+                    BlockShape::Boxes | BlockShape::Door | BlockShape::Fence | BlockShape::Wall | BlockShape::Pane => {
                         let boxes = match info.shape {
                             BlockShape::Boxes => info.boxes.clone(),
+                            BlockShape::Door => registry
+                                .with_state(id, |own| {
+                                    let dy = if matches!(own.state("upper_block_bit"), Some(StateValue::Byte(1))) { -1 } else { 1 };
+                                    let other = registry.state(ctx.region.get(x, y + dy, z));
+                                    shape::door_boxes(own, other.as_ref())
+                                })
+                                .unwrap_or_default(),
                             shape => {
                                 let connect = [(0, -1), (1, 0), (0, 1), (-1, 0)].map(|(dx, dz)| {
-                                    let ni = cache.info(ctx.region.get(x + dx, y, z + dz));
+                                    let nid = ctx.region.get(x + dx, y, z + dz);
+                                    let ni = cache.info(nid);
                                     ni.occludes
                                         || match shape {
-                                            BlockShape::Fence => ni.shape == BlockShape::Fence,
+                                            BlockShape::Fence => ni.shape == BlockShape::Fence || registry.with_state(nid, shape::is_fence_gate).unwrap_or(false),
                                             _ => matches!(ni.shape, BlockShape::Wall | BlockShape::Pane),
                                         }
                                 });
@@ -403,6 +411,7 @@ pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, t
                             }
                         };
                         for b in &boxes {
+                            let tint = if b.flags & Aabb::WATER != 0 { ctx.tint(x, y, z, TintKind::Water) } else { tint };
                             emit_box(&ctx, &mut cache, target, x, y, z, b, &info, tint);
                         }
                     }
@@ -589,25 +598,70 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn box_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, b: &Aabb, info: &Info, tint: [u8; 4], light: [u8; 2]) {
         let tex = &info.tex;
-        let color = if tex.tinted(f.face) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
+        // Which of the block's face textures this box face uses.
+        let slot = if matches!(f.face, Face::Up | Face::Down) { b.cap } else { b.tex };
+        let src = if slot == 0 { f.face } else { Face::ALL[usize::from(slot - 1)] };
+        let color = if tex.tinted(src) || b.flags & Aabb::WATER != 0 { [tint[0], tint[1], tint[2]] } else { [255; 3] };
         let base = self.vertices.len() as u32;
-        let flags = if tex.overlay(f.face) { FLAG_OVERLAY } else { 0 } | u8::from(info.blend) | info.material_flags();
+        let flags = if tex.overlay(src) { FLAG_OVERLAY } else { 0 } | u8::from(info.blend) | info.material_flags();
         let alpha = 255;
-        for c in &f.corners {
+        // Packed textures are laid out for the upright model: work out the
+        // texture coordinates there for boxes turned onto a wall.
+        let (mmin, mmax) = {
+            let (p, q) = (b.model_point(b.min), b.model_point(b.max));
+            ([0, 1, 2].map(|a| p[a].min(q[a])), [0, 1, 2].map(|a| p[a].max(q[a])))
+        };
+        let [x0, _, z0] = mmin;
+        let [x1, y1, z1] = mmax;
+        let mut uvs = [[0u8; 2]; 4];
+        let mut pos = [[0u8; 3]; 4];
+        // The face in the model's frame.
+        let model_face = match b.model_dir(f.normal) {
+            [0, 1, 0] => Face::Up,
+            [0, -1, 0] => Face::Down,
+            [0, 0, -1] => Face::North,
+            [0, 0, 1] => Face::South,
+            [1, 0, 0] => Face::East,
+            _ => Face::West,
+        };
+        for (k, c) in f.corners.iter().enumerate() {
             let p = [0, 1, 2].map(|a| if c[a] == 1 { b.max[a] } else { b.min[a] });
-            let [px, py, pz] = p;
-            let uv = match f.face {
-                Face::Up => [px, pz],
-                Face::Down => [px, 16 - pz],
-                Face::North => [16 - px, 16 - py],
-                Face::South => [px, 16 - py],
-                Face::East => [16 - pz, 16 - py],
-                Face::West => [pz, 16 - py],
+            pos[k] = p;
+            let [px, py, pz] = if b.uv.is_some() { b.model_point(p) } else { p };
+            uvs[k] = match b.uv {
+                // Texture coordinates follow the position in the block, so
+                // slabs show the matching half of the texture as in Bedrock.
+                None => match f.face {
+                    Face::Up => [px, pz],
+                    Face::Down => [px, 16 - pz],
+                    Face::North => [16 - px, 16 - py],
+                    Face::South => [px, 16 - py],
+                    Face::East => [16 - pz, 16 - py],
+                    Face::West => [pz, 16 - py],
+                },
+                // Packed textures: a rectangle from the given origin.
+                Some([su, sv, tu, tv]) => match model_face {
+                    Face::Up => [tu + px - x0, tv + pz - z0],
+                    Face::Down => [tu + px - x0, tv + z1 - pz],
+                    Face::North => [su + x1 - px, sv + y1 - py],
+                    Face::South => [su + px - x0, sv + y1 - py],
+                    Face::East => [su + z1 - pz, sv + y1 - py],
+                    Face::West => [su + pz - z0, sv + y1 - py],
+                },
             };
+        }
+        if b.is_mirrored() {
+            let (lo, hi) = uvs.iter().fold((u8::MAX, 0), |(lo, hi), uv| (lo.min(uv[0]), hi.max(uv[0])));
+            for uv in &mut uvs {
+                uv[0] = lo + hi - uv[0];
+            }
+        }
+        for k in 0..4 {
+            let [px, py, pz] = pos[k];
             self.vertices.push(Vertex {
                 pos: [(x * 16) as u16 + u16::from(px), (y * 16) as u16 + u16::from(py), (z * 16) as u16 + u16::from(pz)],
-                layer: tex.layer(f.face),
-                uv,
+                layer: tex.layer(src),
+                uv: uvs[k],
                 ao: 255,
                 flags,
                 color: [color[0], color[1], color[2], alpha],
@@ -714,17 +768,17 @@ mod tests {
         let r = BlockRegistry::new();
         let t = TextureSet::placeholders();
         let water = r.intern_name("minecraft:water");
-        let stairs = r.intern_name("minecraft:oak_fence_gate");
+        let unsupported = r.intern_name("minecraft:standing_sign");
         let grass = r.intern_name("minecraft:short_grass");
         let mut c = ChunkColumn::new(ChunkPos::new(0, 0), Dimension::Overworld);
         c.set_block(BlockPos::new(0, 0, 0), water);
         c.set_block(BlockPos::new(1, 0, 0), water);
-        c.set_block(BlockPos::new(5, 0, 5), stairs);
+        c.set_block(BlockPos::new(5, 0, 5), unsupported);
         c.set_block(BlockPos::new(8, 0, 8), grass);
         let m = mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap();
         // Two water blocks: 10 faces (shared face removed), all translucent.
         assert_eq!(m.translucent_indices() as usize / 6, 10);
-        // Grass: two planes, both windings = 4 quads; fence gate (no model): nothing.
+        // Grass: two planes, both windings = 4 quads; sign (no model yet): nothing.
         assert_eq!(m.opaque_indices as usize / 6, 4);
         // Water top sits at 14/16 with air above.
         assert!(m.vertices.iter().any(|v| v.pos[1] == 14));

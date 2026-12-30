@@ -258,7 +258,7 @@ impl TextureSet {
         let short = name.strip_prefix("minecraft:").unwrap_or(name);
         let resolved: Option<(FaceKeys, usize)> = self.pack.as_ref().and_then(|p| {
             if let Some(k) = p.blocks.blocks.get(short) {
-                return Some((k.clone(), 0));
+                return Some((k.clone(), engine_variant(short)));
             }
             let (legacy, variant) = legacy_alias(short)?;
             Some((p.blocks.blocks.get(legacy)?.clone(), variant))
@@ -508,6 +508,14 @@ fn tint_of(short: &str) -> (TintKind, u8) {
 /// the legacy entry the game uses for them (with the variant index into
 /// `terrain_texture.json` arrays). Checked only after an exact lookup fails,
 /// so newer packs that add the modern name take precedence automatically.
+/// Blocks listed in blocks.json under a shared multi-texture key whose
+/// variant the game picks itself: the pre-1.20 doors all name `door_upper`
+/// / `door_lower` (oak, spruce, birch, jungle, acacia, dark oak, iron).
+fn engine_variant(short: &str) -> usize {
+    const DOORS: [&str; 7] = ["wooden_door", "spruce_door", "birch_door", "jungle_door", "acacia_door", "dark_oak_door", "iron_door"];
+    DOORS.iter().position(|d| *d == short).unwrap_or(0)
+}
+
 fn legacy_alias(short: &str) -> Option<(&'static str, usize)> {
     const WOOD4: [&str; 4] = ["oak", "spruce", "birch", "jungle"];
     const WOOD6: [&str; 6] = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak"];
