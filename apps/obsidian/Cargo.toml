@@ -1,0 +1,25 @@
+[package]
+name = "obsidian"
+description = "Obsidian client: an independent Minecraft Bedrock Edition engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+obsidian-core.workspace = true
+obsidian-log.workspace = true
+obsidian-world.workspace = true
+obsidian-level.workspace = true
+obsidian-assets.workspace = true
+obsidian-mesh.workspace = true
+obsidian-platform.workspace = true
+obsidian-render.workspace = true
+glam.workspace = true
+crossbeam-channel.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

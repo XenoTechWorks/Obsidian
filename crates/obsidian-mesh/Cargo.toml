@@ -1,0 +1,16 @@
+[package]
+name = "obsidian-mesh"
+description = "CPU meshing of sub-chunks into GPU-ready vertex data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+obsidian-core.workspace = true
+obsidian-world.workspace = true
+obsidian-assets.workspace = true
+
+[lints]
+workspace = true

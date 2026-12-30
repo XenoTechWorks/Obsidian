@@ -1,0 +1,8 @@
+/target
+*.png
+!docs/**/*.png
+# Never commit Mojang content or worlds made by Bedrock.
+/reference/
+*.mcworld
+*.mcpack
+*.apk

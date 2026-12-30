@@ -1,0 +1,258 @@
+//! Chunk streaming: decides which columns to load, loads or generates them
+//! on worker threads, meshes them once their neighbours are known, and keeps
+//! the renderer's meshes in step.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use crossbeam_channel::{Receiver, Sender};
+use obsidian_assets::TextureSet;
+use obsidian_core::{ChunkPos, Dimension};
+use obsidian_mesh::{Neighborhood, SectionMesh, mesh_section};
+use obsidian_render::{MeshId, Renderer};
+use obsidian_world::generator::ChunkGenerator;
+use obsidian_world::{BlockRegistry, ChunkColumn, ChunkMap};
+
+/// Where columns come from.
+pub enum Source {
+    Generator(Box<dyn ChunkGenerator>),
+    /// A saved Bedrock world. `available` lists the columns it contains;
+    /// anything else is permanently absent (and meshes as air).
+    Level { world: Box<obsidian_level::World>, available: HashSet<ChunkPos> },
+}
+
+impl Source {
+    fn has(&self, pos: ChunkPos) -> bool {
+        match self {
+            Source::Generator(_) => true,
+            Source::Level { available, .. } => available.contains(&pos),
+        }
+    }
+}
+
+enum Job {
+    Load(ChunkPos),
+    Mesh(ChunkPos, Box<Neighborhood>, Vec<i8>),
+}
+
+enum Done {
+    Loaded(ChunkPos, Option<ChunkColumn>),
+    Meshed(ChunkPos, Vec<(i8, SectionMesh)>),
+}
+
+pub fn mesh_id(pos: ChunkPos, y: i8) -> MeshId {
+    ((pos.x as u64 & 0xff_ffff) << 40) | ((pos.z as u64 & 0xff_ffff) << 16) | u64::from(y as u8)
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct StreamStats {
+    pub loaded: usize,
+    pub meshed: usize,
+    pub loading: usize,
+    pub meshing: usize,
+    pub load_errors: usize,
+}
+
+pub struct Streamer {
+    pub map: ChunkMap,
+    source: Arc<Source>,
+    registry: Arc<BlockRegistry>,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    loading: HashSet<ChunkPos>,
+    meshing: HashSet<ChunkPos>,
+    /// Columns with meshes uploaded, and the section Ys that have one.
+    meshed: HashMap<ChunkPos, Vec<i8>>,
+    view_distance: i32,
+    load_errors: usize,
+    max_in_flight: usize,
+}
+
+impl Streamer {
+    pub fn new(source: Source, registry: Arc<BlockRegistry>, textures: Arc<TextureSet>, view_distance: i32, threads: usize) -> Self {
+        let (job_tx, job_rx) = crossbeam_channel::unbounded::<Job>();
+        let (done_tx, done_rx) = crossbeam_channel::unbounded::<Done>();
+        let source = Arc::new(source);
+        for i in 0..threads {
+            let (rx, tx) = (job_rx.clone(), done_tx.clone());
+            let (source, registry, textures) = (source.clone(), registry.clone(), textures.clone());
+            std::thread::Builder::new()
+                .name(format!("chunk-worker-{i}"))
+                .spawn(move || worker(rx, tx, source, registry, textures))
+                .expect("spawn chunk worker");
+        }
+        Self {
+            map: ChunkMap::new(Dimension::Overworld),
+            source,
+            registry,
+            jobs: job_tx,
+            done: done_rx,
+            loading: HashSet::new(),
+            meshing: HashSet::new(),
+            meshed: HashMap::new(),
+            view_distance,
+            load_errors: 0,
+            max_in_flight: threads * 4,
+        }
+    }
+
+    pub fn registry(&self) -> &Arc<BlockRegistry> {
+        &self.registry
+    }
+
+    pub fn stats(&self) -> StreamStats {
+        StreamStats {
+            loaded: self.map.len(),
+            meshed: self.meshed.len(),
+            loading: self.loading.len(),
+            meshing: self.meshing.len(),
+            load_errors: self.load_errors,
+        }
+    }
+
+    /// True once every column the source has within view is meshed.
+    pub fn settled(&self, center: ChunkPos) -> bool {
+        if !self.loading.is_empty() || !self.meshing.is_empty() {
+            return false;
+        }
+        let r = self.view_distance;
+        (-r..=r).all(|dz| {
+            (-r..=r).all(|dx| {
+                let p = center.offset(dx, dz);
+                !self.source.has(p) || self.meshed.contains_key(&p)
+            })
+        })
+    }
+
+    /// Section Ys with meshes, per meshed column.
+    pub fn meshed_sections(&self) -> impl Iterator<Item = (ChunkPos, &[i8])> {
+        self.meshed.iter().map(|(p, ys)| (*p, ys.as_slice()))
+    }
+
+    /// Per-frame update: apply finished work, queue new work around `center`.
+    pub fn update(&mut self, center: ChunkPos, renderer: &mut Renderer) {
+        for done in self.done.try_iter().collect::<Vec<_>>() {
+            match done {
+                Done::Loaded(pos, column) => {
+                    self.loading.remove(&pos);
+                    match column {
+                        Some(c) => {
+                            self.map.insert(c);
+                        }
+                        None => self.load_errors += 1,
+                    }
+                }
+                Done::Meshed(pos, sections) => {
+                    self.meshing.remove(&pos);
+                    if !self.map.contains(pos) {
+                        continue; // unloaded while meshing
+                    }
+                    let old = self.meshed.remove(&pos).unwrap_or_default();
+                    for y in old {
+                        renderer.remove_mesh(mesh_id(pos, y));
+                    }
+                    let mut ys = Vec::new();
+                    for (y, mesh) in &sections {
+                        if let Err(e) = renderer.upload_mesh(mesh_id(pos, *y), mesh) {
+                            tracing::error!(?pos, y, "mesh upload failed: {e}");
+                            continue;
+                        }
+                        ys.push(*y);
+                    }
+                    self.meshed.insert(pos, ys);
+                }
+            }
+        }
+
+        let r = self.view_distance;
+        // Unload far columns (with a margin so walking back and forth does
+        // not thrash).
+        let far: Vec<ChunkPos> = self.map.positions().filter(|p| p.chebyshev(center) > r + 2).collect();
+        for pos in far {
+            self.map.remove(pos);
+            if let Some(ys) = self.meshed.remove(&pos) {
+                for y in ys {
+                    renderer.remove_mesh(mesh_id(pos, y));
+                }
+            }
+        }
+
+        // Load: view distance plus one ring, so edge columns can be meshed.
+        let mut wanted: Vec<ChunkPos> = Vec::new();
+        for dz in -(r + 1)..=(r + 1) {
+            for dx in -(r + 1)..=(r + 1) {
+                let p = center.offset(dx, dz);
+                if self.source.has(p) && !self.map.contains(p) && !self.loading.contains(&p) {
+                    wanted.push(p);
+                }
+            }
+        }
+        wanted.sort_by_key(|p| (p.x - center.x).pow(2) + (p.z - center.z).pow(2));
+        for p in wanted {
+            if self.loading.len() + self.meshing.len() >= self.max_in_flight {
+                break;
+            }
+            self.loading.insert(p);
+            let _ = self.jobs.send(Job::Load(p));
+        }
+
+        // Mesh: loaded columns within view whose neighbours are all resolved.
+        let mut ready: Vec<ChunkPos> = self
+            .map
+            .positions()
+            .filter(|p| p.chebyshev(center) <= r && !self.meshed.contains_key(p) && !self.meshing.contains(p))
+            .filter(|p| {
+                (-1..=1).all(|dz| (-1..=1).all(|dx| {
+                    let n = p.offset(dx, dz);
+                    self.map.contains(n) || !self.source.has(n)
+                }))
+            })
+            .collect();
+        ready.sort_by_key(|p| (p.x - center.x).pow(2) + (p.z - center.z).pow(2));
+        for p in ready {
+            if self.loading.len() + self.meshing.len() >= self.max_in_flight {
+                break;
+            }
+            let mut columns: [[Option<Arc<ChunkColumn>>; 3]; 3] = Default::default();
+            for dz in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    columns[(dz + 1) as usize][(dx + 1) as usize] = self.map.get(p.offset(dx, dz)).cloned();
+                }
+            }
+            let ys: Vec<i8> = columns[1][1].as_ref().map(|c| c.subchunks().map(|(y, _)| y).collect()).unwrap_or_default();
+            if ys.is_empty() {
+                self.meshed.insert(p, Vec::new());
+                continue;
+            }
+            self.meshing.insert(p);
+            let _ = self.jobs.send(Job::Mesh(p, Box::new(Neighborhood { columns }), ys));
+        }
+    }
+}
+
+fn worker(jobs: Receiver<Job>, done: Sender<Done>, source: Arc<Source>, registry: Arc<BlockRegistry>, textures: Arc<TextureSet>) {
+    for job in jobs {
+        let result = match job {
+            Job::Load(pos) => {
+                let column = match &*source {
+                    Source::Generator(g) => Some(g.generate(pos)),
+                    Source::Level { world, .. } => match world.load_column(pos, Dimension::Overworld, &registry) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!(?pos, "cannot load chunk: {e}");
+                            None
+                        }
+                    },
+                };
+                Done::Loaded(pos, column)
+            }
+            Job::Mesh(pos, hood, ys) => {
+                let meshes = ys.into_iter().filter_map(|y| mesh_section(&hood, y, &registry, &textures).map(|m| (y, m))).collect();
+                Done::Meshed(pos, meshes)
+            }
+        };
+        if done.send(result).is_err() {
+            break;
+        }
+    }
+}
