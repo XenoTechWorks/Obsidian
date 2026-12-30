@@ -8,6 +8,7 @@
 //! See `obsidian --help` for options.
 
 mod assets;
+mod audio;
 mod camera;
 mod frustum;
 mod hud;
@@ -56,6 +57,7 @@ USAGE:
 WORLD (pick one; default is --test-terrain):
     --world <DIR>          Open a Bedrock world folder (contains level.dat and db/), read-only
     --flat                 Bedrock's default superflat layers
+    --mute                 No sound (also implied by --capture and --benchmark)
     --test-terrain         Engine test terrain (not Bedrock world generation)
     --seed <N>             Seed for --test-terrain [default: 1]
 
@@ -103,6 +105,7 @@ struct Args {
     world: WorldChoice,
     assets: Option<PathBuf>,
     no_assets: bool,
+    mute: bool,
     packs: Vec<PathBuf>,
     view_distance: i32,
     pos: Option<DVec3>,
@@ -122,6 +125,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         world: WorldChoice::Test(1),
         assets: None,
         no_assets: false,
+        mute: false,
         packs: Vec::new(),
         view_distance: 8,
         pos: None,
@@ -156,6 +160,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--seed" => seed = value()?.parse()?,
             "--assets" => a.assets = Some(value()?.into()),
             "--no-assets" => a.no_assets = true,
+            "--mute" => a.mute = true,
             "--pack" => a.packs.push(value()?.into()),
             "--view-distance" => a.view_distance = value()?.parse::<i32>()?.clamp(2, 64),
             "--pos" => {
@@ -230,6 +235,9 @@ struct App {
     selected: usize,
     /// What the uploaded HUD mesh was built from.
     hud_key: Option<(u32, u32, usize, Vec<BlockState>, u64)>,
+    sounds: Arc<obsidian_assets::sound::SoundTable>,
+    audio: Option<audio::Audio>,
+    sound_seed: u32,
     target: Option<(BlockPos, [i32; 3])>,
     bench: Option<Bench>,
 }
@@ -253,9 +261,30 @@ struct Bench {
 }
 
 impl App {
+    /// Plays a block's sound event (`break`, `place`) with Bedrock's random
+    /// variant and pitch range.
+    fn block_sound(sounds: &obsidian_assets::sound::SoundTable, audio: Option<&audio::Audio>, seed: &mut u32, block: &str, event: &str) {
+        let Some(audio) = audio else { return };
+        let Some(ev) = sounds.block_event(block, event) else { return };
+        // xorshift: variety only, not security relevant.
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 17;
+            *seed ^= *seed << 5;
+            *seed
+        };
+        let variant = &ev.variants[next() as usize % ev.variants.len()];
+        let t = (next() % 1000) as f32 / 1000.0;
+        let pitch = ev.pitch.0 + (ev.pitch.1 - ev.pitch.0) * t;
+        if let Some(clip) = sounds.clip(variant) {
+            audio.play(clip, ev.volume, pitch);
+        }
+    }
+
     fn new(args: Args) -> Result<Self> {
-        let assets::Loaded { textures, biomes } = assets::load(args.assets.as_deref(), args.no_assets, &args.packs)?;
+        let assets::Loaded { textures, biomes, sounds } = assets::load(args.assets.as_deref(), args.no_assets, &args.packs)?;
         let (pos, look) = (args.pos, args.look);
+        let args_no_sound = args.mute || args.capture.is_some() || args.benchmark.is_some();
         let camera = Camera::new(pos.unwrap_or(DVec3::new(0.5, 100.0, 0.5)), look.map_or(-45.0, |l| l.0), look.map_or(25.0, |l| l.1));
         let camera_eye = camera.position;
         let args_bench = args.benchmark.is_some();
@@ -283,6 +312,17 @@ impl App {
             hotbar: default_hotbar(),
             selected: 0,
             hud_key: None,
+            sounds,
+            audio: if args_no_sound { None } else {
+                match audio::Audio::open() {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        tracing::warn!("no sound: {e:#}");
+                        None
+                    }
+                }
+            },
+            sound_seed: 0x2545_f491,
             target: None,
             bench: args_bench.then(Bench::default),
         })
@@ -410,6 +450,9 @@ impl App {
         if let Some((pos, normal)) = self.target {
             let (brk, place, pick) = edit_click;
             if brk {
+                if let Some(state) = registry.state(streamer.map.block(pos)) {
+                    Self::block_sound(&self.sounds, self.audio.as_ref(), &mut self.sound_seed, state.name(), "break");
+                }
                 streamer.set_block(pos, BlockId::AIR);
             } else if place {
                 let at = BlockPos::new(pos.x + normal[0], pos.y + normal[1], pos.z + normal[2]);
@@ -420,6 +463,7 @@ impl App {
                 let inside = solid && !self.player.flying && self.player.aabb().intersects(&cell);
                 let replaceable = matches!(registry.shape(streamer.map.block(at)), BlockShape::Air | BlockShape::Liquid | BlockShape::Cross);
                 if !inside && replaceable {
+                    Self::block_sound(&self.sounds, self.audio.as_ref(), &mut self.sound_seed, self.hotbar[self.selected].name(), "place");
                     streamer.set_block(at, id);
                 }
             } else if pick && let Some(state) = registry.state(streamer.map.block(pos)) {

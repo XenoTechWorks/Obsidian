@@ -69,7 +69,8 @@ Controls: click to capture the mouse, Esc to release. F switches between
 flying (WASD, Space/Shift up/down, Ctrl faster, wheel for speed) and walking
 (WASD, Space jump, Ctrl sprint). Left click breaks a block, right click
 places the selected one (1-9), middle click picks; edits are not saved. F2
-takes a screenshot. `--benchmark <secs>` prints performance numbers.
+takes a screenshot. `--benchmark <secs>` prints performance numbers;
+`--mute` turns sound off.
 
 ## Repository layout
 

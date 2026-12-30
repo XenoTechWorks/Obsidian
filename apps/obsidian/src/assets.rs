@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use obsidian_assets::sound::SoundTable;
 use obsidian_assets::biome::BiomeTable;
 use obsidian_assets::geometry::{parse_animations, parse_geometry, resolve_inheritance};
 use obsidian_assets::{Installation, TextureSet};
@@ -12,6 +13,7 @@ use obsidian_core::version::TARGET_VERSION;
 pub struct Loaded {
     pub textures: Arc<TextureSet>,
     pub biomes: Arc<BiomeTable>,
+    pub sounds: Arc<SoundTable>,
 }
 
 /// `explicit`: `--assets`; `None` means discover. `packs`: user resource
@@ -36,7 +38,7 @@ pub fn load(explicit: Option<&Path>, disabled: bool, packs: &[PathBuf]) -> Resul
                 obsidian_assets::install::DIR_ENV
             );
         }
-        return Ok(Loaded { textures: Arc::new(TextureSet::placeholders()), biomes: Arc::new(BiomeTable::fallback()) });
+        return Ok(Loaded { textures: Arc::new(TextureSet::placeholders()), biomes: Arc::new(BiomeTable::fallback()), sounds: Arc::new(SoundTable::empty()) });
     };
     match install.version {
         Some(v) if v != TARGET_VERSION => tracing::warn!(installation = %v, target = %TARGET_VERSION, "installation version differs from Obsidian's target; assets are read as that version"),
@@ -52,7 +54,14 @@ pub fn load(explicit: Option<&Path>, disabled: bool, packs: &[PathBuf]) -> Resul
             BiomeTable::fallback()
         }
     };
-    Ok(Loaded { textures: Arc::new(textures), biomes: Arc::new(biomes) })
+    let sounds = match SoundTable::from_stack(install.resource_stack(packs)?) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("sound tables not loaded ({e}); playing no sounds");
+            SoundTable::empty()
+        }
+    };
+    Ok(Loaded { textures: Arc::new(textures), biomes: Arc::new(biomes), sounds: Arc::new(sounds) })
 }
 
 /// `obsidian assets [--assets DIR] [--world DIR]`: what the importer finds.

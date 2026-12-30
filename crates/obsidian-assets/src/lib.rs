@@ -22,6 +22,7 @@ pub mod geometry;
 pub mod install;
 pub mod json;
 pub mod pack;
+pub mod sound;
 pub mod stack;
 pub mod terrain;
 pub mod texture;

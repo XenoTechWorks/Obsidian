@@ -16,7 +16,8 @@ Target release: Bedrock **26.71** (BDS 1.26.71.1, protocol 2259).
 | World generation | Bedrock default superflat layers; engine test terrain (not vanilla) | vanilla world generation |
 | Networking | RakNet client (ping, handshake, ACKs, ordering, splits) and RequestNetworkSettings/NetworkSettings, unit-tested only; detection of 1.26 NetherNet servers | **NetherNet/WebRTC, which BDS 1.26 requires**; login, encryption, compression, all gameplay packets |
 | HUD | crosshair, 9-slot hotbar with selection and isometric block icons from the block's own textures (drawn as plain shapes, scaled like Bedrock's GUI) | Bedrock's HUD textures, text, health/hunger/XP, inventory screen, menus |
-| Gameplay | free-fly camera; walking with gravity, jumping, sprinting, step-up and collision against block models; breaking, placing and picking blocks (in memory only) | survival rules, inventory, entities, sound, saving, everything else |
+| Sound | block break/place sounds: Bedrock's sound tables (`blocks.json` groups, `sounds.json`, `sound_definitions.json`) with variants, volume and pitch ranges; FSB5 banks with FMOD ADPCM decoded (checked frame by frame against each frame's stored history); software mixer on the default output device | positional audio, footsteps, music, ambience, entity sounds, Vorbis/PCM FSB banks and `.ogg` files, volume settings |
+| Gameplay | free-fly camera; walking with gravity, jumping, sprinting, step-up and collision against block models; breaking, placing and picking blocks (in memory only) | survival rules, inventory, entities, saving, everything else |
 
 ## Verified against real Bedrock data
 
