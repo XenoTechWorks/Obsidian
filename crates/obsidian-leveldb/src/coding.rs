@@ -38,11 +38,16 @@ pub fn parse_internal_key(ikey: &[u8]) -> Result<(&[u8], u64, u8)> {
     Ok((user, tag >> 8, (tag & 0xff) as u8))
 }
 
-#[cfg(test)]
+
 pub fn put_varint64(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
     }
     out.push(v as u8);
+}
+
+pub fn put_length_prefixed(out: &mut Vec<u8>, s: &[u8]) {
+    put_varint64(out, s.len() as u64);
+    out.extend_from_slice(s);
 }

@@ -55,7 +55,10 @@ USAGE:
                                      (RakNet + network settings; login is not implemented)
 
 WORLD (pick one; default is --test-terrain):
-    --world <DIR>          Open a Bedrock world folder (contains level.dat and db/), read-only
+    --world <DIR>          Open a Bedrock world folder (contains level.dat and db/); block
+                           changes are saved into it (see --read-only)
+    --read-only            Do not save changes to the world (also implied by --capture
+                           and --benchmark, and when the world is open in Bedrock/BDS)
     --flat                 Bedrock's default superflat layers
     --mute                 No sound (also implied by --capture and --benchmark)
     --inventory            Start with the inventory screen open
@@ -114,6 +117,7 @@ struct Args {
     assets: Option<PathBuf>,
     no_assets: bool,
     mute: bool,
+    read_only: bool,
     inventory: bool,
     /// Time of day in ticks; None = the world's own time (noon otherwise).
     time: Option<f64>,
@@ -141,6 +145,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         assets: None,
         no_assets: false,
         mute: false,
+        read_only: false,
         inventory: false,
         time: None,
         freeze_time: false,
@@ -182,6 +187,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--assets" => a.assets = Some(value()?.into()),
             "--no-assets" => a.no_assets = true,
             "--mute" => a.mute = true,
+            "--read-only" => a.read_only = true,
             "--inventory" => a.inventory = true,
             "--time" => a.time = Some(value()?.parse()?),
             "--freeze-time" => a.freeze_time = true,
@@ -419,9 +425,21 @@ impl App {
                 Source::Generator(Box::new(FlatGenerator::bedrock_default(&registry)))
             }
             WorldChoice::Level(path) => {
-                let world = obsidian_level::World::open(path).with_context(|| format!("cannot open world {}", path.display()))?;
+                let read_only = self.args.read_only || self.args.capture.is_some() || self.args.benchmark.is_some();
+                let world = if read_only {
+                    obsidian_level::World::open(path)
+                } else {
+                    match obsidian_level::World::open_writable(path) {
+                        Err(obsidian_level::Error::Db(obsidian_leveldb::Error::Locked)) => {
+                            tracing::warn!("the world is open in another program (Bedrock or a server): opening it read-only, changes will not be saved");
+                            obsidian_level::World::open(path)
+                        }
+                        other => other,
+                    }
+                }
+                .with_context(|| format!("cannot open world {}", path.display()))?;
                 let available: HashSet<ChunkPos> = world.chunk_positions(Dimension::Overworld)?.into_iter().collect();
-                tracing::info!(name = world.level().level_name, chunks = available.len(), "opened Bedrock world (read-only)");
+                tracing::info!(name = world.level().level_name, chunks = available.len(), saving = world.writable(), "opened Bedrock world");
                 if self.args.time.is_none()
                     && let Some(t) = world.level().root.get_i64("Time")
                 {
@@ -833,6 +851,9 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(s) = self.streamer.as_mut() {
+            s.save();
+        }
         // Renderer before window: the surface must go before the window does.
         self.renderer = None;
         self.window = None;

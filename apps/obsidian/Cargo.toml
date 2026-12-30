@@ -12,6 +12,7 @@ obsidian-core.workspace = true
 obsidian-log.workspace = true
 obsidian-world.workspace = true
 obsidian-level.workspace = true
+obsidian-leveldb.workspace = true
 obsidian-assets.workspace = true
 obsidian-mesh.workspace = true
 obsidian-platform.workspace = true

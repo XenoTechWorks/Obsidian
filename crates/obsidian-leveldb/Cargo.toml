@@ -1,6 +1,6 @@
 [package]
 name = "obsidian-leveldb"
-description = "Read-only reader for Mojang's LevelDB fork (Bedrock world databases)"
+description = "Reader and write-ahead-log writer for Mojang's LevelDB fork (Bedrock world databases)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 flate2.workspace = true
+libc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

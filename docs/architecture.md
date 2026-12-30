@@ -10,7 +10,7 @@ apps/obsidian            client binary: window loop, camera, chunk streaming
   +-- obsidian-mesh      CPU meshing of sub-chunks -> 16-byte vertices
   +-- obsidian-assets    resource packs, .brarchive, blocks.json, textures
   +-- obsidian-level     Bedrock world reader: level.dat, chunk keys, sub-chunks
-  |     +-- obsidian-leveldb   read-only Mojang LevelDB
+  |     +-- obsidian-leveldb   Mojang LevelDB reader + log writer
   |     +-- obsidian-nbt       Bedrock NBT (LE + network)
   +-- obsidian-world     world model: block states, paletted storage, columns
   +-- obsidian-core      coordinates, dimensions, version target

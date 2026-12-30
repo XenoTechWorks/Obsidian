@@ -22,8 +22,8 @@ or real Bedrock data.
      `ChunkMap`. Goal: join BDS (`online-mode=false`) and see its world.
 4. **Player**: PlayerAuthInput, movement and collision matching Bedrock,
    server-authoritative corrections.
-5. **World writing**: LevelDB writes and compaction (or a vetted crate),
-   SubChunkPrefix encoding; singleplayer saving.
+5. **World writing**: block changes are saved (log appends, SubChunkPrefix
+   encoding). Still to do: the player, entities, new chunks, compaction.
 6. **Older worlds**: block-state upgrade schemas, legacy sub-chunk formats.
 7. **Microsoft sign-in** for online servers.
 8. Entities, block entities, inventory, UI, sound, and the rest of gameplay.

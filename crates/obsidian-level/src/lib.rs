@@ -18,6 +18,7 @@
 mod chunk_key;
 mod data3d;
 mod level_dat;
+mod save;
 mod subchunk;
 
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ use thiserror::Error;
 pub use chunk_key::{ChunkKey, tag};
 pub use data3d::{Data3D, decode_data3d};
 pub use level_dat::LevelDat;
+pub use save::SaveReport;
 pub use subchunk::decode_subchunk;
 
 #[derive(Debug, Error)]
@@ -47,7 +49,8 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// An open Bedrock world, read-only.
+/// An open Bedrock world: read-only from [`World::open`], or writable (see
+/// [`World::save_blocks`]) from [`World::open_writable`].
 pub struct World {
     path: PathBuf,
     level: LevelDat,
@@ -63,12 +66,27 @@ impl World {
         Ok(Self { path, level, db })
     }
 
+    /// Opens the world for writing. Fails with
+    /// [`obsidian_leveldb::Error::Locked`] while Bedrock or a server has it
+    /// open; holds the lock until dropped.
+    pub fn open_writable(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let level = LevelDat::read(&path.join("level.dat"))?;
+        let db = obsidian_leveldb::Db::open_writable(path.join("db"))?;
+        Ok(Self { path, level, db })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     pub fn level(&self) -> &LevelDat {
         &self.level
+    }
+
+    /// True if opened with [`World::open_writable`].
+    pub fn writable(&self) -> bool {
+        self.db.writable()
     }
 
     pub fn db(&self) -> &obsidian_leveldb::Db {
@@ -128,6 +146,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obsidian_world::StateValue;
 
     /// Loads every chunk of a world made by the real Bedrock Dedicated Server.
     /// Set `OBSIDIAN_TEST_WORLD` to the world folder to run it.
@@ -159,5 +178,77 @@ mod tests {
             registry.len()
         );
         assert!(registry.len() > 10);
+    }
+
+    /// Edits a copy of a BDS world and reads it back: blocks, a removed
+    /// block entity, and heightmaps. (The same edits were also loaded by BDS
+    /// 1.26.71.1 itself, which found every block and saved them back
+    /// unchanged.) Also checks the heightmap rule against every column.
+    #[test]
+    fn saves_into_a_copy_of_a_real_world_if_available() {
+        let Ok(src) = std::env::var("OBSIDIAN_TEST_WORLD") else { return };
+        let dst = std::env::temp_dir().join(format!("obsidian-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dst);
+        copy_dir(Path::new(&src), &dst);
+        let r = BlockRegistry::new();
+        let d = Dimension::Overworld;
+
+        // Heightmaps as Bedrock wrote them follow `counts_for_height`.
+        let w = World::open(&dst).unwrap();
+        for pos in w.chunk_positions(d).unwrap() {
+            let col = w.load_column(pos, d, &r).unwrap().unwrap();
+            let data = w.db().get(&ChunkKey::new(pos, d, tag::DATA_3D).encode()).unwrap().unwrap();
+            let hm = decode_data3d(&data, d.subchunk_count()).unwrap().heightmap;
+            for x in 0..16 {
+                for z in 0..16 {
+                    let top = (-64..320).rev().find(|&y| obsidian_world::shape::counts_for_height(&r.state(col.block(obsidian_core::BlockPos::new(pos.x * 16 + x, y, pos.z * 16 + z))).unwrap()));
+                    assert_eq!(i32::from(hm[(z * 16 + x) as usize]), top.map_or(0, |y| y + 65), "heightmap at {pos:?} {x},{z}");
+                }
+            }
+        }
+        drop(w);
+
+        let w = World::open_writable(&dst).unwrap();
+        assert!(matches!(World::open_writable(&dst), Err(Error::Db(obsidian_leveldb::Error::Locked))));
+        let chunk = ChunkPos::new(0, 0);
+        let mut col = w.load_column(chunk, d, &r).unwrap().unwrap();
+        let at = |x, y, z| obsidian_core::BlockPos::new(x, y, z);
+        let top = (-64..320).rev().find(|&y| !col.block(at(3, y, 3)).is_air()).unwrap();
+        let gold = r.intern_name("minecraft:gold_block");
+        let door = r.intern(obsidian_world::BlockState::new(
+            "minecraft:wooden_door",
+            vec![("minecraft:cardinal_direction".into(), StateValue::String("north".into())), ("open_bit".into(), StateValue::Byte(1)), ("upper_block_bit".into(), StateValue::Byte(0)), ("door_hinge_bit".into(), StateValue::Byte(0))],
+        ));
+        let changed = [at(3, top + 1, 3), at(3, top + 2, 3), at(3, top - 3, 3), at(3, 200, 3)];
+        col.set_block(changed[0], gold);
+        col.set_block(changed[1], door);
+        col.set_block(changed[2], obsidian_world::BlockId::AIR);
+        col.set_block(changed[3], gold); // a sub-chunk that did not exist
+        let col = std::sync::Arc::new(col);
+        let report = w.save_blocks(d, &|p| (p == chunk).then(|| col.clone()), &changed, &r).unwrap();
+        assert_eq!(report.columns, 1);
+        drop(w);
+
+        let w = World::open(&dst).unwrap();
+        let back = w.load_column(chunk, d, &r).unwrap().unwrap();
+        for p in changed {
+            assert_eq!(r.state(back.block(p)), r.state(col.block(p)), "{p:?}");
+        }
+        let data = w.db().get(&ChunkKey::new(chunk, d, tag::DATA_3D).encode()).unwrap().unwrap();
+        assert_eq!(decode_data3d(&data, d.subchunk_count()).unwrap().heightmap[3 * 16 + 3], 200 + 65);
+        std::fs::remove_dir_all(&dst).unwrap();
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &target);
+            } else if e.file_name() != "LOCK" {
+                std::fs::copy(e.path(), target).unwrap();
+            }
+        }
     }
 }

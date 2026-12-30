@@ -645,6 +645,18 @@ pub fn model_of(state: &BlockState) -> (BlockShape, Vec<Aabb>) {
     (BlockShape::Cube, vec![])
 }
 
+/// Whether a block counts for a column's height (Data3D heightmap):
+/// Bedrock skips air and plants (grass, flowers, two-tall plants, flat
+/// plants like leaf litter); checked against every column of a BDS world.
+pub fn counts_for_height(state: &BlockState) -> bool {
+    let (shape, boxes) = model_of(state);
+    match shape {
+        BlockShape::Air | BlockShape::Cross => false,
+        BlockShape::Boxes => !boxes.iter().all(|b| b.is_plane()),
+        _ => true,
+    }
+}
+
 /// Fences connect to fence gates.
 pub fn is_fence_gate(state: &BlockState) -> bool {
     let name = state.name().strip_prefix("minecraft:").unwrap_or(state.name());

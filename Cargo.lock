@@ -1260,6 +1260,7 @@ dependencies = [
  "obsidian-assets",
  "obsidian-core",
  "obsidian-level",
+ "obsidian-leveldb",
  "obsidian-log",
  "obsidian-mesh",
  "obsidian-net",
@@ -1306,6 +1307,7 @@ name = "obsidian-leveldb"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "libc",
  "thiserror 2.0.27",
  "tracing",
 ]

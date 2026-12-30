@@ -109,34 +109,50 @@ impl<'a> LogReader<'a> {
 pub fn write_log(records: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for rec in records {
-        let mut rest: &[u8] = rec;
-        let mut first = true;
-        loop {
-            let left = BLOCK_SIZE - out.len() % BLOCK_SIZE;
-            if left < HEADER_SIZE {
-                out.resize(out.len() + left, 0);
-                continue;
-            }
-            let avail = left - HEADER_SIZE;
-            let n = rest.len().min(avail);
-            let last = n == rest.len();
-            let ty = match (first, last) {
-                (true, true) => FULL,
-                (true, false) => FIRST,
-                (false, true) => LAST,
-                (false, false) => MIDDLE,
-            };
-            let crc = crc32c::mask(crc32c::extend(crc32c::value(&[ty]), &rest[..n]));
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&(n as u16).to_le_bytes());
-            out.push(ty);
-            out.extend_from_slice(&rest[..n]);
-            rest = &rest[n..];
-            first = false;
-            if last {
-                break;
-            }
-        }
+        append_record(&mut out, 0, rec);
     }
     out
+}
+
+/// Encodes one logical record as it is appended to a log whose current
+/// length is `offset`: zero padding when fewer than 7 bytes are left in the
+/// block, then FULL or FIRST/MIDDLE.../LAST fragments.
+pub fn append_record(out: &mut Vec<u8>, offset: usize, rec: &[u8]) {
+    let mut rest: &[u8] = rec;
+    let mut first = true;
+    loop {
+        let left = BLOCK_SIZE - (offset + out.len()) % BLOCK_SIZE;
+        if left < HEADER_SIZE {
+            out.resize(out.len() + left, 0);
+            continue;
+        }
+        let avail = left - HEADER_SIZE;
+        let n = rest.len().min(avail);
+        let last = n == rest.len();
+        let ty = match (first, last) {
+            (true, true) => FULL,
+            (true, false) => FIRST,
+            (false, true) => LAST,
+            (false, false) => MIDDLE,
+        };
+        let crc = crc32c::mask(crc32c::extend(crc32c::value(&[ty]), &rest[..n]));
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+        out.push(ty);
+        out.extend_from_slice(&rest[..n]);
+        rest = &rest[n..];
+        first = false;
+        if last {
+            return;
+        }
+    }
+}
+
+/// Zero bytes that move a log of length `offset` to the next block, which
+/// readers skip; used before appending after a damaged tail.
+pub fn pad_to_block(offset: usize) -> usize {
+    match offset % BLOCK_SIZE {
+        0 => 0,
+        r => BLOCK_SIZE - r,
+    }
 }

@@ -28,6 +28,8 @@ pub struct Version {
     pub levels: Vec<Vec<FileMeta>>,
     pub log_number: u64,
     pub prev_log_number: u64,
+    pub next_file_number: u64,
+    pub last_sequence: u64,
 }
 
 fn user_key(ikey: &[u8]) -> Result<Vec<u8>> {
@@ -40,6 +42,8 @@ pub fn replay(path: &Path) -> Result<Version> {
     let mut files: Vec<BTreeMap<u64, FileMeta>> = vec![BTreeMap::new(); NUM_LEVELS];
     let mut log_number = 0;
     let mut prev_log_number = 0;
+    let mut next_file_number = 0;
+    let mut last_sequence = 0;
 
     while let Some(record) = reader.next_record() {
         let mut input = record.as_slice();
@@ -53,9 +57,8 @@ pub fn replay(path: &Path) -> Result<Version> {
                     }
                 }
                 2 => log_number = get_varint64(&mut input)?,
-                3 | 4 => {
-                    get_varint64(&mut input)?; // next file number / last sequence
-                }
+                3 => next_file_number = get_varint64(&mut input)?,
+                4 => last_sequence = get_varint64(&mut input)?,
                 5 => {
                     get_varint32(&mut input)?; // compact pointer: level, key
                     get_length_prefixed(&mut input)?;
@@ -95,5 +98,5 @@ pub fn replay(path: &Path) -> Result<Version> {
             v
         })
         .collect();
-    Ok(Version { levels, log_number, prev_log_number })
+    Ok(Version { levels, log_number, prev_log_number, next_file_number, last_sequence })
 }

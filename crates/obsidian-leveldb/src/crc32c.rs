@@ -38,7 +38,6 @@ pub fn unmask(masked: u32) -> u32 {
     rot.rotate_left(15)
 }
 
-#[cfg(test)]
 pub fn mask(crc: u32) -> u32 {
     crc.rotate_right(15).wrapping_add(MASK_DELTA)
 }

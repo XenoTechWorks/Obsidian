@@ -8,13 +8,40 @@ Obsidian is not a launcher, emulator, compatibility layer or fork of any
 other project, and contains no Mojang code or assets. Game assets are
 imported at run time from a copy of Bedrock you own.
 
-> **Early development.** Obsidian can open Bedrock worlds read-only, render
-> them with lighting and block models, and let you walk around and break or
-> place blocks in memory. It cannot join servers yet (Bedrock 1.26 servers
-> use a WebRTC transport Obsidian does not implement). See
-> [docs/status.md](docs/status.md) for exactly what works.
+> **Early development.** Obsidian opens Bedrock worlds, renders them, lets
+> you walk around and break or place blocks, and saves those changes back in
+> a form Bedrock reads. It does not draw entities yet and cannot join servers
+> (Bedrock 1.26 servers use a WebRTC transport Obsidian does not implement).
+> See [docs/status.md](docs/status.md) for exactly what works.
 
-![](docs/screenshot.png)
+![Obsidian rendering its test terrain with generated placeholder textures](docs/screenshot.png)
+
+*Screenshot uses Obsidian's generated placeholder textures; with a Bedrock
+installation the real textures are used.*
+
+## What works
+
+* **Worlds:** reads Bedrock worlds (LevelDB, sub-chunk palettes, biomes) and
+  **saves block changes** into them: sub-chunks are rewritten keeping
+  Bedrock's own palette data, block entities of removed blocks are dropped,
+  heightmaps updated, all as one atomic LevelDB write. BDS 1.26.71 loads
+  worlds edited this way and keeps the changes. Obsidian refuses to write
+  while Bedrock or a server has the world open.
+* **Rendering** (Vulkan): HDR with 4x MSAA, a physically based sky with sun,
+  moon, stars and clouds, day/night, sun and moon shadows, smooth lighting
+  with ambient occlusion, depth-aware water with reflections, swaying
+  foliage, ACES tonemapping. Built in, no shader packs needed; see
+  [docs/rendering.md](docs/rendering.md).
+* **Blocks:** textures, biome tints and state-driven models for most blocks,
+  including doors, trapdoors, fence gates, stairs, slabs, fences, walls,
+  panes, levers, cauldrons, anvils and more. Door/trapdoor/gate orientation
+  is measured on the reference server.
+* **Playing:** walking with collision, breaking/placing/picking blocks,
+  hotbar and creative inventory, block sounds decoded from the game's FMOD
+  banks.
+
+Not yet: entities and block entities (beds, signs, chests' models...),
+survival rules, saving the player's position, multiplayer.
 
 ## Building
 
@@ -36,8 +63,12 @@ cargo run --release
 # Bedrock's default superflat layers
 cargo run --release -- --flat
 
-# Open a Bedrock world folder read-only (close it in the game/server first)
+# Open a Bedrock world folder; block changes are saved into it
 cargo run --release -- --world "/path/to/minecraftWorlds/<world>"
+
+# ...or look without saving anything. Obsidian is young: back up worlds you
+# care about before letting it write to them.
+cargo run --release -- --world <dir> --read-only
 
 # Pick a specific Bedrock installation to import assets from
 cargo run --release -- --world <dir> --assets "/path/to/installation"
@@ -68,7 +99,9 @@ generated missing-texture patterns (one colour per block type). `--pack
 Controls: click to capture the mouse, Esc to release. F switches between
 flying (WASD, Space/Shift up/down, Ctrl faster, wheel for speed) and walking
 (WASD, Space jump, Ctrl sprint). Left click breaks a block, right click
-places the selected one (1-9), middle click picks; E opens the inventory; edits are not saved. F2
+places the selected one (1-9), middle click picks; E opens the inventory. In a world opened with
+`--world`, changes are saved about once a second and when you quit (not
+with `--read-only`, or when the world is open in Bedrock or a server). F2
 takes a screenshot. `--benchmark <secs>` prints performance numbers;
 `--mute` turns sound off. T moves time forward an hour.
 Graphics options (`--msaa`, `--shadows`, `--time`...) are in
@@ -80,10 +113,10 @@ Graphics options (`--msaa`, `--shadows`, `--time`...) are in
 |---|---|
 | `apps/obsidian` | the client |
 | `crates/obsidian-core` | coordinates, dimensions, the targeted Bedrock version |
-| `crates/obsidian-world` | block states, Bedrock-layout paletted chunk storage |
+| `crates/obsidian-world` | block states, Bedrock-layout paletted chunk storage, block models and collision shapes |
 | `crates/obsidian-nbt` | Bedrock NBT (little-endian and network) |
-| `crates/obsidian-leveldb` | read-only reader for Mojang's LevelDB fork |
-| `crates/obsidian-level` | Bedrock world reader |
+| `crates/obsidian-leveldb` | Mojang's LevelDB fork: reader, write-ahead-log writer, LevelDB-compatible locking |
+| `crates/obsidian-level` | Bedrock world reader and block-change writer |
 | `crates/obsidian-assets` | installation discovery, pack stacks, `.brarchive`, block textures, biome colours, entity geometry |
 | `crates/obsidian-mesh` | sub-chunk meshing and lighting |
 | `crates/obsidian-net` | RakNet client, first game packets, NetherNet detection |
