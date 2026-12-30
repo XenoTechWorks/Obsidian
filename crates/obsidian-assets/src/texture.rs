@@ -22,6 +22,8 @@ use crate::{ResourcePack, Result};
 /// Edge length of every layer.
 pub const TEXTURE_SIZE: u32 = 16;
 const LAYER_BYTES: usize = (TEXTURE_SIZE * TEXTURE_SIZE * 4) as usize;
+/// A plain white layer, for untextured shapes (HUD).
+pub const WHITE_LAYER: u16 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Face {
@@ -207,6 +209,7 @@ impl TextureSet {
         };
         push_layer(&mut state, missing_texture("obsidian:missing"));
         state.by_path.insert("missing:obsidian:missing".into(), 0);
+        push_layer(&mut state, [255u8; LAYER_BYTES]);
         Self { pack, state: Mutex::new(state) }
     }
 
@@ -566,7 +569,7 @@ mod tests {
         assert_eq!(a, t.block("minecraft:stone"));
         assert_ne!(a.layers[0], b.layers[0]);
         assert!(a.layers.iter().all(|&l| l == a.layers[0]));
-        assert_eq!(t.snapshot().layers.len(), 3);
+        assert_eq!(t.snapshot().layers.len(), 4);
         assert_eq!(a.tint_mask, 0, "placeholders are not tinted");
         assert!(a.placeholder);
     }

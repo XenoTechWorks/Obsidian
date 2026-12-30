@@ -10,6 +10,7 @@
 mod assets;
 mod camera;
 mod frustum;
+mod hud;
 mod player;
 mod streaming;
 
@@ -227,6 +228,8 @@ struct App {
     player: Player,
     hotbar: Vec<BlockState>,
     selected: usize,
+    /// What the uploaded HUD mesh was built from.
+    hud_key: Option<(u32, u32, usize, Vec<BlockState>, u64)>,
     target: Option<(BlockPos, [i32; 3])>,
     bench: Option<Bench>,
 }
@@ -279,6 +282,7 @@ impl App {
             player: Player::new(camera_eye),
             hotbar: default_hotbar(),
             selected: 0,
+            hud_key: None,
             target: None,
             bench: args_bench.then(Bench::default),
         })
@@ -444,6 +448,12 @@ impl App {
 
         // Visible sections.
         let size = window.inner_size();
+        let hud_key = (size.width, size.height, self.selected, self.hotbar.clone(), generation);
+        if self.hud_key.as_ref() != Some(&hud_key) {
+            let mesh = hud::build(size.width, size.height, &self.hotbar, self.selected, &registry, &self.textures);
+            renderer.upload_mesh(hud::HUD_MESH, &mesh)?;
+            self.hud_key = Some(hud_key);
+        }
         let aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
         let view_proj = self.camera.view_proj(aspect);
         let frustum = Frustum::new(view_proj);
@@ -470,7 +480,7 @@ impl App {
         let fog_end = (self.args.view_distance * 16) as f32;
         // Bedrock's clear-day sky, as linear RGB.
         let sky = srgb_to_linear([0x78, 0xa7, 0xff]);
-        renderer.render(&FrameInput { view_proj, sky, fog_start: fog_end * 0.6, fog_end, opaque: &opaque, translucent: &translucent })?;
+        renderer.render(&FrameInput { view_proj, sky, fog_start: fog_end * 0.6, fog_end, opaque: &opaque, translucent: &translucent, overlay: Some((hud::HUD_MESH, hud::projection(size.width, size.height))) })?;
 
         // Headless capture: once everything in view is meshed and the
         // textures are current, save a frame and quit.

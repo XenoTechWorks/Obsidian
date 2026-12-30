@@ -74,6 +74,9 @@ pub struct FrameInput<'a> {
     pub opaque: &'a [Draw],
     /// Drawn after opaque, in the given order (far to near).
     pub translucent: &'a [Draw],
+    /// Screen overlay (HUD): a mesh drawn last, blended, with its own
+    /// projection and no fog. All its indices count as translucent.
+    pub overlay: Option<(MeshId, Mat4)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -430,6 +433,20 @@ impl Renderer {
                     draws += 1;
                     triangles += u64::from(count / 3);
                 }
+            }
+            if let Some((id, proj)) = input.overlay
+                && let Some(m) = self.meshes.get(&id)
+                && m.translucent > 0
+            {
+                let hud = Push { view_proj: proj.to_cols_array(), origin: [0.0; 4], fog_color: [0.0; 4], fog: [f32::MAX, f32::MAX, 0.0, 0.0] };
+                let hud_bytes = std::slice::from_raw_parts((&hud as *const Push).cast::<u8>(), std::mem::size_of::<Push>());
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.translucent);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, &[self.descriptor_set], &[]);
+                d.cmd_push_constants(cmd, self.pipelines.layout, stages, 0, hud_bytes);
+                d.cmd_bind_vertex_buffers(cmd, 0, &[m.buffer.buffer], &[0]);
+                d.cmd_bind_index_buffer(cmd, m.buffer.buffer, m.index_offset, vk::IndexType::UINT32);
+                d.cmd_draw_indexed(cmd, m.translucent, 1, m.opaque, 0, 0);
+                draws += 1;
             }
             d.cmd_end_rendering(cmd);
         }

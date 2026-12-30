@@ -15,7 +15,8 @@ Target release: Bedrock **26.71** (BDS 1.26.71.1, protocol 2259).
 | Assets | installation discovery (MCPELauncher, `$OBSIDIAN_BEDROCK_DIR`, `--assets`), version detection, versioned pack stacks + user packs, `.brarchive`, block textures/variants/overlays, materials from alpha, biome colours, entity geometry and animation parsing | rendering entities, sounds (`.fsb` not decoded), particles, UI, languages, flipbook animation, PBR texture sets, world packs |
 | World generation | Bedrock default superflat layers; engine test terrain (not vanilla) | vanilla world generation |
 | Networking | RakNet client (ping, handshake, ACKs, ordering, splits) and RequestNetworkSettings/NetworkSettings, unit-tested only; detection of 1.26 NetherNet servers | **NetherNet/WebRTC, which BDS 1.26 requires**; login, encryption, compression, all gameplay packets |
-| Gameplay | free-fly camera; walking with gravity, jumping, sprinting, step-up and collision against block models; breaking, placing and picking blocks (in memory only) | survival rules, inventory, HUD, entities, sound, saving, everything else |
+| HUD | crosshair, 9-slot hotbar with selection and isometric block icons from the block's own textures (drawn as plain shapes, scaled like Bedrock's GUI) | Bedrock's HUD textures, text, health/hunger/XP, inventory screen, menus |
+| Gameplay | free-fly camera; walking with gravity, jumping, sprinting, step-up and collision against block models; breaking, placing and picking blocks (in memory only) | survival rules, inventory, entities, sound, saving, everything else |
 
 ## Verified against real Bedrock data
 
