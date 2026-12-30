@@ -35,10 +35,15 @@ struct Globals {
 };
 
 struct Push {
-    // xyz: section origin relative to the camera; w: unused.
+    // Terrain: xyz section origin relative to the camera.
+    // Entities: rgb colour-mask tint (linear), w material flags.
     origin: vec4<f32>,
+    // Entities: x sky light, y block light (0..1), z texture layer.
     misc: vec4<f32>,
+    // HUD: projection. Entities: camera-relative model matrix.
     mat: mat4x4<f32>,
+    // Entities: xy texture size / layer size.
+    extra: vec4<f32>,
 };
 
 var<immediate> pc: Push;
@@ -53,6 +58,8 @@ var<immediate> pc: Push;
 @group(0) @binding(7) var hdr: texture_2d<f32>;
 // Opaque scene depth (reverse-Z), single-sampled.
 @group(0) @binding(8) var scene_depth: texture_depth_2d;
+// Entity textures, each in the top-left corner of a layer.
+@group(0) @binding(9) var entity_tex: texture_2d_array<f32>;
 
 const PI: f32 = 3.14159265;
 

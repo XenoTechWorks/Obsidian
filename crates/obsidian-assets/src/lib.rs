@@ -10,7 +10,9 @@
 //!   delta packs up to that version, plus any user packs;
 //! * [`TextureSet`] resolves block textures, materials and tints;
 //! * [`biome`] computes biome colours from colormaps and biome definitions;
-//! * [`geometry`] parses entity/block geometry files.
+//! * [`geometry`] parses entity/block geometry files and animations;
+//! * [`entity`] reads client entity definitions, render controllers and
+//!   entity materials, evaluated with [`molang`].
 //!
 //! Packs store files either loose or inside `__brarchive` containers (see
 //! [`brarchive`]); [`ResourcePack`] hides the difference.
@@ -18,9 +20,11 @@
 pub mod biome;
 pub mod blocks_json;
 pub mod brarchive;
+pub mod entity;
 pub mod geometry;
 pub mod install;
 pub mod json;
+pub mod molang;
 pub mod pack;
 pub mod sound;
 pub mod stack;

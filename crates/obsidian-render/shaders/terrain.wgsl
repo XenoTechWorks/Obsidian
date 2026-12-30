@@ -263,3 +263,101 @@ fn fs_translucent(i: FragIn) -> @location(0) vec4<f32> {
     c += (g.sun_color.rgb + g.moon_color.rgb) * 0.03 * sun / max(a, 0.001);
     return vec4<f32>(apply_fog(c, i.rel, i.light.x), a);
 }
+
+// Entities: models with their own normals, textures from `entity_tex`,
+// lit by the light at the entity's position like terrain is.
+
+const EF_ALPHA_TEST: u32 = 1u;
+const EF_COLOR_MASK: u32 = 2u;
+const EF_EMISSIVE: u32 = 4u;
+
+struct EntIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct EntOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) rel: vec3<f32>,
+    @location(2) n: vec3<f32>,
+};
+
+fn entity_common(v: EntIn) -> EntOut {
+    var o: EntOut;
+    o.rel = (pc.mat * vec4<f32>(v.pos, 1.0)).xyz;
+    o.n = (pc.mat * vec4<f32>(v.normal.xyz, 0.0)).xyz;
+    o.uv = v.uv * pc.extra.xy;
+    o.clip = vec4<f32>(o.rel, 1.0);
+    return o;
+}
+
+@vertex
+fn vs_entity(v: EntIn) -> EntOut {
+    var o = entity_common(v);
+    o.clip = g.view_proj * vec4<f32>(o.rel, 1.0);
+    return o;
+}
+
+@vertex
+fn vs_entity_shadow(v: EntIn) -> EntOut {
+    var o = entity_common(v);
+    o.clip = g.shadow_mat * vec4<f32>(o.rel, 1.0);
+    return o;
+}
+
+fn entity_sample(uv: vec2<f32>) -> vec4<f32> {
+    return textureSample(entity_tex, samp, uv, u32(pc.misc.z));
+}
+
+// Shaded colour and coverage of an entity fragment.
+fn entity_shade(i: EntOut, frag: vec2<f32>, t: vec4<f32>) -> vec4<f32> {
+    let flags = u32(pc.origin.w);
+    var alpha = 1.0;
+    if (flags & EF_ALPHA_TEST) != 0u {
+        let fw = max(fwidth(t.a), 0.0001);
+        alpha = clamp((t.a - 0.5) / fw + 0.5, 0.0, 1.0);
+    }
+    var albedo = t.rgb;
+    var glow = 0.0;
+    if (flags & EF_COLOR_MASK) != 0u {
+        // Texture alpha marks the parts that take the entity's colour.
+        albedo = mix(t.rgb, t.rgb * pc.origin.rgb, select(t.a, 1.0, (flags & EF_ALPHA_TEST) != 0u));
+    }
+    if (flags & EF_EMISSIVE) != 0u {
+        // Low alpha glows (cut-out emissive layers glow where drawn).
+        glow = select(1.0 - t.a, 1.0, (flags & EF_ALPHA_TEST) != 0u);
+    }
+    var n = i.n;
+    let len = length(n);
+    n = select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 0.0001);
+    var c = shade(albedo, i.rel, n, false, 1.0, pc.misc.xy, frag);
+    c += albedo * 1.2 * glow;
+    return vec4<f32>(apply_fog(c, i.rel, pc.misc.x), alpha);
+}
+
+@fragment
+fn fs_entity(i: EntOut) -> @location(0) vec4<f32> {
+    let t = entity_sample(i.uv);
+    let c = entity_shade(i, i.clip.xy, t);
+    if c.a <= 0.0 {
+        discard;
+    }
+    return c;
+}
+
+@fragment
+fn fs_entity_blend(i: EntOut) -> @location(0) vec4<f32> {
+    let t = entity_sample(i.uv);
+    let c = entity_shade(i, i.clip.xy, t);
+    return vec4<f32>(c.rgb, t.a);
+}
+
+@fragment
+fn fs_entity_shadow(i: EntOut) {
+    let t = entity_sample(i.uv);
+    if (u32(pc.origin.w) & EF_ALPHA_TEST) != 0u && t.a < 0.5 {
+        discard;
+    }
+}

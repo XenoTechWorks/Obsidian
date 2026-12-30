@@ -10,6 +10,7 @@
 mod assets;
 mod audio;
 mod camera;
+mod entities;
 mod frustum;
 mod hud;
 mod player;
@@ -248,6 +249,7 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     streamer: Option<Streamer>,
+    entities: entities::Entities,
     textures: Arc<TextureSet>,
     biomes: Arc<BiomeTable>,
     texture_generation: u64,
@@ -342,7 +344,7 @@ impl App {
     }
 
     fn new(args: Args) -> Result<Self> {
-        let assets::Loaded { textures, biomes, sounds } = assets::load(args.assets.as_deref(), args.no_assets, &args.packs)?;
+        let assets::Loaded { textures, biomes, sounds, entities } = assets::load(args.assets.as_deref(), args.no_assets, &args.packs)?;
         let (pos, look) = (args.pos, args.look);
         let start_inventory = args.inventory;
         let args_time = args.time;
@@ -355,6 +357,7 @@ impl App {
             window: None,
             renderer: None,
             streamer: None,
+            entities: entities::Entities::new(entities, textures.clone()),
             textures,
             biomes,
             texture_generation: 0,
@@ -668,6 +671,8 @@ impl App {
                 }
             }
         }
+        self.entities.sync(streamer, renderer);
+        let entity_draws = self.entities.draws(cam, f64::from(fog_end) + 16.0);
         renderer.render(&FrameInput {
             view_proj,
             camera: cam,
@@ -678,6 +683,7 @@ impl App {
             opaque: &opaque,
             translucent: &translucent,
             shadow_casters: &casters,
+            entities: &entity_draws,
             overlay: Some((hud::HUD_MESH, hud::projection(size.width, size.height))),
         })?;
 
@@ -724,8 +730,8 @@ impl App {
             let r = renderer.stats();
             let p = self.camera.position;
             window.set_title(&format!(
-                "Obsidian | {fps:.0} fps | {:.1} {:.1} {:.1} | yaw {:.0} pitch {:.0} | chunks {}/{} (queue {}+{}, {} failed) | draws {} | {:.1}k tris | {} blocks | {} | [{}] {} | target {}",
-                p.x, p.y, p.z, self.camera.yaw, self.camera.pitch, s.meshed, s.loaded, s.loading, s.meshing, s.load_errors, r.draws, r.triangles as f64 / 1000.0, streamer.registry().len(),
+                "Obsidian | {fps:.0} fps | {:.1} {:.1} {:.1} | yaw {:.0} pitch {:.0} | chunks {}/{} (queue {}+{}, {} failed) | draws {} | {:.1}k tris | {} entities | {} blocks | {} | [{}] {} | target {}",
+                p.x, p.y, p.z, self.camera.yaw, self.camera.pitch, s.meshed, s.loaded, s.loading, s.meshing, s.load_errors, r.draws, r.triangles as f64 / 1000.0, self.entities.count(), streamer.registry().len(),
                 if self.player.flying { format!("flying {:.0}", self.speed) } else { "walking".to_string() },
                 self.selected + 1,
                 self.hotbar[self.selected].name().trim_start_matches("minecraft:"),

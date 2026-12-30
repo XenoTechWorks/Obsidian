@@ -7,9 +7,10 @@
 //! Shading is directional face brightness times per-vertex ambient
 //! occlusion times smooth sky/block light (see [`light`]).
 
+pub mod entity;
 pub mod light;
 mod mesher;
 mod vertex;
 
-pub use mesher::{Neighborhood, mesh_section};
+pub use mesher::{Neighborhood, mesh_section, section_light};
 pub use vertex::{SectionMesh, Vertex};

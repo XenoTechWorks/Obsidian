@@ -12,9 +12,11 @@
 //! Implemented: `level.dat` fields, chunk discovery, and block data from
 //! `SubChunkPrefix` records in formats 1, 8 and 9 (every world saved since
 //! 1.2.13), and biomes from `Data3D`. Not implemented yet: legacy pre-1.2.13
-//! terrain (formats 0, 2-7 and `LegacyTerrain`), pre-1.18 `Data2D` biomes, block entities, entities, block-state
-//! upgrading for worlds saved by older versions, and writing.
+//! terrain (formats 0, 2-7 and `LegacyTerrain`), pre-1.18 `Data2D` biomes, pre-1.18.30 `Entity` records, block-state
+//! upgrading for worlds saved by older versions. Actors are read from
+//! `actorprefix` records (see [`Actor`]).
 
+mod actors;
 mod chunk_key;
 mod data3d;
 mod level_dat;
@@ -27,6 +29,7 @@ use obsidian_core::{ChunkPos, Dimension};
 use obsidian_world::{BlockRegistry, ChunkColumn};
 use thiserror::Error;
 
+pub use actors::{Actor, decode_actor};
 pub use chunk_key::{ChunkKey, tag};
 pub use data3d::{Data3D, decode_data3d};
 pub use level_dat::LevelDat;

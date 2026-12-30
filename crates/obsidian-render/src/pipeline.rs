@@ -1,5 +1,5 @@
 //! Pipelines: sky lookup table, shadow map, HDR scene (sky, opaque,
-//! translucent), composite to the display, and the HUD overlay.
+//! translucent, entities), composite to the display, and the HUD overlay.
 
 use std::ffi::CStr;
 
@@ -24,6 +24,7 @@ pub struct Push {
     pub origin: [f32; 4],
     pub misc: [f32; 4],
     pub mat: [f32; 16],
+    pub extra: [f32; 4],
 }
 
 pub const PUSH_SIZE: u32 = std::mem::size_of::<Push>() as u32;
@@ -45,6 +46,18 @@ pub struct Pipelines {
     pub sky: vk::Pipeline,
     pub composite: vk::Pipeline,
     pub hud: vk::Pipeline,
+    /// Entities: back-face culled, two-sided, blended, and shadow casters.
+    pub entity: vk::Pipeline,
+    pub entity_nocull: vk::Pipeline,
+    pub entity_blend: vk::Pipeline,
+    pub entity_shadow: vk::Pipeline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vertices {
+    None,
+    Terrain,
+    Entity,
 }
 
 #[derive(Clone, Copy)]
@@ -52,7 +65,7 @@ struct Desc<'a> {
     module: vk::ShaderModule,
     vs: &'a CStr,
     fs: Option<&'a CStr>,
-    terrain_vertices: bool,
+    vertices: Vertices,
     color: Option<vk::Format>,
     depth: Option<vk::Format>,
     samples: vk::SampleCountFlags,
@@ -80,6 +93,7 @@ impl Pipelines {
             b(6, vk::DescriptorType::SAMPLER),
             b(7, vk::DescriptorType::SAMPLED_IMAGE),
             b(8, vk::DescriptorType::SAMPLED_IMAGE),
+            b(9, vk::DescriptorType::SAMPLED_IMAGE),
         ];
         // SAFETY: valid device and create infos; destroyed in `destroy`.
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)? };
@@ -100,7 +114,7 @@ impl Pipelines {
             module: terrain,
             vs: c"vs_main",
             fs: Some(c"fs_opaque"),
-            terrain_vertices: true,
+            vertices: Vertices::Terrain,
             color: Some(HDR_FORMAT),
             depth: Some(DEPTH_FORMAT),
             samples,
@@ -135,7 +149,7 @@ impl Pipelines {
             module: sky,
             vs: c"vs_full",
             fs: Some(c"fs_sky_lut"),
-            terrain_vertices: false,
+            vertices: Vertices::None,
             color: Some(HDR_FORMAT),
             depth: None,
             samples: vk::SampleCountFlags::TYPE_1,
@@ -153,20 +167,41 @@ impl Pipelines {
         let hud_p = build(
             ctx,
             layout,
-            Desc { module: hud, vs: c"vs_hud", fs: Some(c"fs_hud"), terrain_vertices: true, color: Some(display_format), blend: true, cull: vk::CullModeFlags::BACK, ..fullscreen },
+            Desc { module: hud, vs: c"vs_hud", fs: Some(c"fs_hud"), vertices: Vertices::Terrain, color: Some(display_format), blend: true, cull: vk::CullModeFlags::BACK, ..fullscreen },
+        )?;
+        let ent = Desc { vs: c"vs_entity", fs: Some(c"fs_entity"), vertices: Vertices::Entity, ..base };
+        let entity = build(ctx, layout, ent)?;
+        let entity_nocull = build(ctx, layout, Desc { cull: vk::CullModeFlags::NONE, ..ent })?;
+        let entity_blend = build(ctx, layout, Desc { fs: Some(c"fs_entity_blend"), blend: true, depth_write: false, alpha_to_coverage: false, ..ent })?;
+        let entity_shadow = build(
+            ctx,
+            layout,
+            Desc {
+                vs: c"vs_entity_shadow",
+                fs: Some(c"fs_entity_shadow"),
+                vertices: Vertices::Entity,
+                color: None,
+                depth: Some(SHADOW_FORMAT),
+                samples: vk::SampleCountFlags::TYPE_1,
+                compare: vk::CompareOp::LESS_OR_EQUAL,
+                cull: vk::CullModeFlags::NONE,
+                alpha_to_coverage: false,
+                depth_bias: true,
+                ..base
+            },
         )?;
         unsafe {
             for m in [terrain, sky, composite, hud] {
                 d.destroy_shader_module(m, None);
             }
         }
-        Ok(Self { set_layout, layout, opaque, translucent, shadow, sky_lut, sky: sky_p, composite: composite_p, hud: hud_p })
+        Ok(Self { set_layout, layout, opaque, translucent, shadow, sky_lut, sky: sky_p, composite: composite_p, hud: hud_p, entity, entity_nocull, entity_blend, entity_shadow })
     }
 
     pub fn destroy(&self, ctx: &Context) {
         // SAFETY: device is idle.
         unsafe {
-            for p in [self.opaque, self.translucent, self.shadow, self.sky_lut, self.sky, self.composite, self.hud] {
+            for p in [self.opaque, self.translucent, self.shadow, self.sky_lut, self.sky, self.composite, self.hud, self.entity, self.entity_nocull, self.entity_blend, self.entity_shadow] {
                 ctx.device.destroy_pipeline(p, None);
             }
             ctx.device.destroy_pipeline_layout(self.layout, None);
@@ -187,10 +222,17 @@ fn build(ctx: &Context, layout: vk::PipelineLayout, p: Desc<'_>) -> Result<vk::P
         vk::VertexInputAttributeDescription::default().location(2).binding(0).format(vk::Format::R8G8B8A8_UNORM).offset(12),
         vk::VertexInputAttributeDescription::default().location(3).binding(0).format(vk::Format::R8G8B8A8_UINT).offset(16),
     ];
-    let vertex_input = if p.terrain_vertices {
-        vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&attrs)
-    } else {
-        vk::PipelineVertexInputStateCreateInfo::default()
+    // Entity vertices: position f32x3, normal snorm8x4, uv f32x2.
+    let evb = [vk::VertexInputBindingDescription::default().binding(0).stride(24).input_rate(vk::VertexInputRate::VERTEX)];
+    let eattrs = [
+        vk::VertexInputAttributeDescription::default().location(0).binding(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
+        vk::VertexInputAttributeDescription::default().location(1).binding(0).format(vk::Format::R8G8B8A8_SNORM).offset(12),
+        vk::VertexInputAttributeDescription::default().location(2).binding(0).format(vk::Format::R32G32_SFLOAT).offset(16),
+    ];
+    let vertex_input = match p.vertices {
+        Vertices::Terrain => vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&attrs),
+        Vertices::Entity => vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&evb).vertex_attribute_descriptions(&eattrs),
+        Vertices::None => vk::PipelineVertexInputStateCreateInfo::default(),
     };
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);

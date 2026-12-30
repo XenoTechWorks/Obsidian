@@ -1,13 +1,15 @@
 //! Vulkan renderer.
 //!
 //! Vulkan 1.3 core with dynamic rendering and synchronization2, through ash.
-//! The renderer owns GPU copies of section meshes (keyed by caller-chosen
-//! ids) and the block texture array; each frame the caller supplies the
-//! camera, the time of day and the sections to draw.
+//! The renderer owns GPU copies of section and entity meshes (keyed by
+//! caller-chosen ids), the block texture array and the entity texture
+//! array; each frame the caller supplies the camera, the time of day, the
+//! sections and the entities to draw.
 //!
 //! Frame: (1) a sky lookup table from a physically based atmosphere, (2) a
 //! shadow map from the sun or moon, (3) the scene in HDR with MSAA (sky,
-//! opaque terrain with alpha-to-coverage, translucent terrain), resolved,
+//! opaque terrain with alpha-to-coverage, entities, translucent terrain),
+//! resolved,
 //! (4) exposure + ACES tonemapping to the display, then the HUD.
 //!
 //! Resource lifetime: two frames in flight. Anything the GPU might still be
@@ -29,6 +31,7 @@ use ash::vk;
 use glam::{DMat4, DVec3, Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 use obsidian_assets::TextureArray;
+use obsidian_mesh::entity::EntityVertex;
 use obsidian_mesh::{SectionMesh, Vertex};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use thiserror::Error;
@@ -83,6 +86,42 @@ pub struct Draw {
     pub origin: Vec3,
 }
 
+/// How an entity part is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityPass {
+    /// Opaque or cut out, back faces culled.
+    Culled,
+    /// Opaque or cut out, two-sided.
+    TwoSided,
+    /// Alpha blended, after opaque geometry.
+    Blended,
+}
+
+/// Material flags for [`EntityDraw::flags`].
+pub mod entity_flags {
+    pub const ALPHA_TEST: u32 = 1;
+    pub const COLOR_MASK: u32 = 2;
+    pub const EMISSIVE: u32 = 4;
+}
+
+/// One entity mesh to draw.
+#[derive(Clone, Copy, Debug)]
+pub struct EntityDraw {
+    pub mesh: MeshId,
+    /// Model matrix relative to the camera position (blocks).
+    pub model: Mat4,
+    /// Layer of the entity texture array and the texture's size relative to
+    /// the layer (the texture sits in the layer's top-left corner).
+    pub layer: u32,
+    pub uv_scale: [f32; 2],
+    /// Colour-mask tint, linear RGB.
+    pub tint: [f32; 3],
+    /// Sky and block light at the entity, 0..1.
+    pub light: [f32; 2],
+    pub flags: u32,
+    pub pass: EntityPass,
+}
+
 pub struct FrameInput<'a> {
     /// Camera-relative view-projection (reverse-Z).
     pub view_proj: Mat4,
@@ -99,6 +138,8 @@ pub struct FrameInput<'a> {
     pub translucent: &'a [Draw],
     /// Sections that may cast shadows into view (not frustum culled).
     pub shadow_casters: &'a [Draw],
+    /// Entity meshes (also drawn into the shadow map).
+    pub entities: &'a [EntityDraw],
     /// Screen overlay (HUD): a mesh drawn last, blended, with its own
     /// projection and no fog. All its indices count as translucent.
     pub overlay: Option<(MeshId, Mat4)>,
@@ -227,6 +268,7 @@ pub struct Renderer {
     sets: Vec<vk::DescriptorSet>,
     uniforms: Vec<Buffer>,
     textures: Option<GpuTextures>,
+    entity_textures: Option<GpuTextures>,
     targets: Option<Targets>,
     sky_lut: Image,
     shadow: Image,
@@ -262,7 +304,7 @@ impl Renderer {
 
         let n = FRAMES_IN_FLIGHT as u32;
         let pool_sizes = [
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(5 * n),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(6 * n),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(3 * n),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(n),
         ];
@@ -347,6 +389,7 @@ impl Renderer {
             sets,
             uniforms,
             textures: None,
+            entity_textures: None,
             targets: Some(targets),
             sky_lut,
             shadow,
@@ -371,6 +414,7 @@ impl Renderer {
         // caller uploads real textures.
         let mut placeholder = TextureArray::default();
         placeholder.layers.push([255; 16 * 16 * 4]);
+        r.entity_textures = Some(GpuTextures::upload_layers(&r.ctx, r.upload_pool, 16, 1, vec![255; 16 * 16 * 4], "entity textures")?);
         r.set_textures(&placeholder)?;
         Ok(r)
     }
@@ -405,15 +449,29 @@ impl Renderer {
         Ok(())
     }
 
+    /// Replaces the entity texture array: `layers` square RGBA8 layers of
+    /// `size` texels, back to back.
+    pub fn set_entity_textures(&mut self, size: u32, layers: usize, bytes: Vec<u8>) -> Result<()> {
+        // SAFETY: waiting for idle makes it safe to replace in-use objects.
+        unsafe { self.ctx.device.device_wait_idle()? };
+        let new = GpuTextures::upload_layers(&self.ctx, self.upload_pool, size, layers, bytes, "entity textures")?;
+        if let Some(old) = self.entity_textures.replace(new) {
+            old.destroy(&self.ctx);
+        }
+        self.write_descriptors();
+        Ok(())
+    }
+
     /// Points every frame's descriptor set at the current resources. Call
     /// with the device idle.
     fn write_descriptors(&self) {
-        let (Some(tex), Some(targets)) = (&self.textures, &self.targets) else { return };
+        let (Some(tex), Some(etex), Some(targets)) = (&self.textures, &self.entity_textures, &self.targets) else { return };
         let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         let img = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(ro)];
         let smp = |s| [vk::DescriptorImageInfo::default().sampler(s)];
         let (t0, t1, t2, t3, t5, t6, t7) = (img(tex.image.view), smp(tex.sampler), img(self.shadow.view), smp(self.shadow_sampler), img(self.sky_lut.view), smp(self.linear_sampler), img(targets.hdr.view));
         let t8 = img(targets.depth_resolved.view);
+        let t9 = img(etex.image.view);
         for (set, ubo) in self.sets.iter().zip(&self.uniforms) {
             let b4 = [vk::DescriptorBufferInfo::default().buffer(ubo.buffer).offset(0).range(std::mem::size_of::<Globals>() as u64)];
             let w = |binding: u32, ty: vk::DescriptorType| vk::WriteDescriptorSet::default().dst_set(*set).dst_binding(binding).descriptor_type(ty);
@@ -427,6 +485,7 @@ impl Renderer {
                 w(6, vk::DescriptorType::SAMPLER).image_info(&t6),
                 w(7, vk::DescriptorType::SAMPLED_IMAGE).image_info(&t7),
                 w(8, vk::DescriptorType::SAMPLED_IMAGE).image_info(&t8),
+                w(9, vk::DescriptorType::SAMPLED_IMAGE).image_info(&t9),
             ];
             // SAFETY: the device is idle; all referenced objects are alive.
             unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
@@ -496,6 +555,30 @@ impl Renderer {
         self.pending.push(PendingCopy { staging, dst: buffer.buffer });
         self.stats.mesh_bytes += buffer.size;
         self.meshes.insert(id, GpuMesh { buffer, index_offset: vbytes.len() as u64, opaque: mesh.opaque_indices, translucent: mesh.translucent_indices() });
+        Ok(())
+    }
+
+    /// Uploads (or replaces) an entity mesh.
+    pub fn upload_entity_mesh(&mut self, id: MeshId, vertices: &[EntityVertex], indices: &[u32]) -> Result<()> {
+        self.remove_mesh(id);
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let vbytes = EntityVertex::slice_as_bytes(vertices);
+        let mut data = Vec::with_capacity(vbytes.len() + indices.len() * 4);
+        data.extend_from_slice(vbytes);
+        data.extend(indices.iter().flat_map(|i| i.to_le_bytes()));
+        let staging = Buffer::with_data(&self.ctx, &data, vk::BufferUsageFlags::TRANSFER_SRC, "entity mesh staging")?;
+        let buffer = Buffer::new(
+            &self.ctx,
+            data.len() as u64,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+            "entity mesh",
+        )?;
+        self.pending.push(PendingCopy { staging, dst: buffer.buffer });
+        self.stats.mesh_bytes += buffer.size;
+        self.meshes.insert(id, GpuMesh { buffer, index_offset: vbytes.len() as u64, opaque: indices.len() as u32, translucent: 0 });
         Ok(())
     }
 
@@ -653,6 +736,28 @@ impl Renderer {
             }
         };
 
+        // Draws the entities of the given passes with the bound pipeline.
+        let draw_entities = |passes: &[EntityPass], draws: &mut usize, triangles: &mut u64| {
+            for e in input.entities.iter().filter(|e| passes.contains(&e.pass)) {
+                let Some(m) = meshes.get(&e.mesh) else { continue };
+                let push = Push {
+                    origin: [e.tint[0], e.tint[1], e.tint[2], e.flags as f32],
+                    misc: [e.light[0], e.light[1], e.layer as f32, 0.0],
+                    mat: e.model.to_cols_array(),
+                    extra: [e.uv_scale[0], e.uv_scale[1], 0.0, 0.0],
+                };
+                // SAFETY: recording state; buffers are alive for this frame.
+                unsafe {
+                    d.cmd_push_constants(cmd, layout, stages, 0, push.bytes());
+                    d.cmd_bind_vertex_buffers(cmd, 0, &[m.buffer.buffer], &[0]);
+                    d.cmd_bind_index_buffer(cmd, m.buffer.buffer, m.index_offset, vk::IndexType::UINT32);
+                    d.cmd_draw_indexed(cmd, m.opaque, 1, 0, 0, 0);
+                }
+                *draws += 1;
+                *triangles += u64::from(m.opaque / 3);
+            }
+        };
+
         // 1. Sky lookup table.
         let (lw, lh) = SKY_LUT_SIZE;
         image_barrier(&self.ctx, cmd, self.sky_lut.image, color, (vk::ImageLayout::UNDEFINED, attach), all, color_write, (0, 1), 1);
@@ -688,6 +793,8 @@ impl Renderer {
                 d.cmd_push_constants(cmd, layout, stages, 0, default_push.bytes());
                 let (mut sd, mut st) = (0, 0);
                 draw_sections(input.shadow_casters, false, &mut sd, &mut st);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.entity_shadow);
+                draw_entities(&[EntityPass::Culled, EntityPass::TwoSided], &mut sd, &mut st);
             }
             d.cmd_end_rendering(cmd);
         }
@@ -730,6 +837,10 @@ impl Renderer {
             d.cmd_draw(cmd, 3, 1, 0, 0);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.opaque);
             draw_sections(input.opaque, false, &mut draws, &mut triangles);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.entity);
+            draw_entities(&[EntityPass::Culled], &mut draws, &mut triangles);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.entity_nocull);
+            draw_entities(&[EntityPass::TwoSided], &mut draws, &mut triangles);
             d.cmd_end_rendering(cmd);
         }
         let attachments_done = (
@@ -776,6 +887,8 @@ impl Renderer {
             d.cmd_set_viewport(cmd, 0, &viewport(w, h));
             d.cmd_set_scissor(cmd, 0, &[rect(w, h)]);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.entity_blend);
+            draw_entities(&[EntityPass::Blended], &mut draws, &mut triangles);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.translucent);
             draw_sections(input.translucent, true, &mut draws, &mut triangles);
             d.cmd_end_rendering(cmd);
@@ -928,7 +1041,7 @@ impl Drop for Renderer {
         for (_, m) in std::mem::take(&mut self.meshes) {
             m.buffer.destroy(&self.ctx);
         }
-        if let Some(t) = self.textures.take() {
+        for t in [self.textures.take(), self.entity_textures.take()].into_iter().flatten() {
             t.destroy(&self.ctx);
         }
         if let Some(t) = self.targets.take() {

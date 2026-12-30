@@ -14,6 +14,8 @@ pub struct Loaded {
     pub textures: Arc<TextureSet>,
     pub biomes: Arc<BiomeTable>,
     pub sounds: Arc<SoundTable>,
+    /// Entity definitions, models and animations (none without an installation).
+    pub entities: Option<Arc<crate::entities::EntityAssets>>,
 }
 
 /// `explicit`: `--assets`; `None` means discover. `packs`: user resource
@@ -38,7 +40,7 @@ pub fn load(explicit: Option<&Path>, disabled: bool, packs: &[PathBuf]) -> Resul
                 obsidian_assets::install::DIR_ENV
             );
         }
-        return Ok(Loaded { textures: Arc::new(TextureSet::placeholders()), biomes: Arc::new(BiomeTable::fallback()), sounds: Arc::new(SoundTable::empty()) });
+        return Ok(Loaded { textures: Arc::new(TextureSet::placeholders()), biomes: Arc::new(BiomeTable::fallback()), sounds: Arc::new(SoundTable::empty()), entities: None });
     };
     match install.version {
         Some(v) if v != TARGET_VERSION => tracing::warn!(installation = %v, target = %TARGET_VERSION, "installation version differs from Obsidian's target; assets are read as that version"),
@@ -61,7 +63,14 @@ pub fn load(explicit: Option<&Path>, disabled: bool, packs: &[PathBuf]) -> Resul
             SoundTable::empty()
         }
     };
-    Ok(Loaded { textures: Arc::new(textures), biomes: Arc::new(biomes), sounds: Arc::new(sounds) })
+    let entities = match crate::entities::EntityAssets::load(&install.resource_stack(packs)?, install.behavior_stack().ok().as_ref()) {
+        Ok(e) => Some(Arc::new(e)),
+        Err(e) => {
+            tracing::warn!("entity definitions not loaded ({e:#}); entities are not drawn");
+            None
+        }
+    };
+    Ok(Loaded { textures: Arc::new(textures), biomes: Arc::new(biomes), sounds: Arc::new(sounds), entities })
 }
 
 /// `obsidian assets [--assets DIR] [--world DIR]`: what the importer finds.

@@ -10,7 +10,8 @@ imported at run time from a copy of Bedrock you own.
 
 > **Early development.** Obsidian opens Bedrock worlds, renders them, lets
 > you walk around and break or place blocks, and saves those changes back in
-> a form Bedrock reads. It does not draw entities yet and cannot join servers
+> a form Bedrock reads. Mobs saved in the world are drawn, standing still
+> (there is no mob AI yet). It cannot join servers
 > (Bedrock 1.26 servers use a WebRTC transport Obsidian does not implement).
 > See [docs/status.md](docs/status.md) for exactly what works.
 
@@ -36,11 +37,16 @@ installation the real textures are used.*
   including doors, trapdoors, fence gates, stairs, slabs, fences, walls,
   panes, levers, cauldrons, anvils and more. Door/trapdoor/gate orientation
   is measured on the reference server.
+* **Entities:** mobs stored in a world are drawn with the game's own
+  entity definitions, render controllers, models, textures and materials,
+  evaluated with a built-in Molang interpreter: variants, babies, dyed wool
+  and climate variants come out as saved. They stand in their rest pose
+  where they were saved; Obsidian does not simulate them yet.
 * **Playing:** walking with collision, breaking/placing/picking blocks,
   hotbar and creative inventory, block sounds decoded from the game's FMOD
   banks.
 
-Not yet: entities and block entities (beds, signs, chests' models...),
+Not yet: entity movement and animation, block entities (beds, signs, chests' models...),
 survival rules, saving the player's position, multiplayer.
 
 ## Building
@@ -116,9 +122,9 @@ Graphics options (`--msaa`, `--shadows`, `--time`...) are in
 | `crates/obsidian-world` | block states, Bedrock-layout paletted chunk storage, block models and collision shapes |
 | `crates/obsidian-nbt` | Bedrock NBT (little-endian and network) |
 | `crates/obsidian-leveldb` | Mojang's LevelDB fork: reader, write-ahead-log writer, LevelDB-compatible locking |
-| `crates/obsidian-level` | Bedrock world reader and block-change writer |
-| `crates/obsidian-assets` | installation discovery, pack stacks, `.brarchive`, block textures, biome colours, entity geometry |
-| `crates/obsidian-mesh` | sub-chunk meshing and lighting |
+| `crates/obsidian-level` | Bedrock world reader (blocks, biomes, actors) and block-change writer |
+| `crates/obsidian-assets` | installation discovery, pack stacks, `.brarchive`, block textures, biome colours, entity definitions, geometry, Molang |
+| `crates/obsidian-mesh` | sub-chunk meshing and lighting, entity model baking |
 | `crates/obsidian-net` | RakNet client, first game packets, NetherNet detection |
 | `crates/obsidian-render` | Vulkan renderer (ash) |
 | `crates/obsidian-platform` | window and input (winit) |

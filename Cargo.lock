@@ -1257,16 +1257,19 @@ dependencies = [
  "cpal",
  "crossbeam-channel",
  "glam",
+ "image",
  "obsidian-assets",
  "obsidian-core",
  "obsidian-level",
  "obsidian-leveldb",
  "obsidian-log",
  "obsidian-mesh",
+ "obsidian-nbt",
  "obsidian-net",
  "obsidian-platform",
  "obsidian-render",
  "obsidian-world",
+ "serde_json",
  "tracing",
 ]
 
@@ -1324,6 +1327,7 @@ dependencies = [
 name = "obsidian-mesh"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "obsidian-assets",
  "obsidian-core",
  "obsidian-world",

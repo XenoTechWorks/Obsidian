@@ -9,8 +9,8 @@
 //!   { "identifier", "texture_width", ... }, "bones": [...] } ]`.
 //!
 //! Bones hold cubes with box UVs (`"uv": [u, v]`) or per-face UVs. This module
-//! parses and resolves inheritance; turning models into meshes and evaluating
-//! Molang in animations are later steps (entities are not rendered yet).
+//! parses and resolves inheritance; `obsidian_mesh::entity` turns models
+//! into meshes.
 
 use std::collections::HashMap;
 
@@ -37,6 +37,11 @@ pub struct Bone {
     pub inflate: f32,
     pub cubes: Vec<Cube>,
     pub locators: HashMap<String, [f32; 3]>,
+    /// Legacy `neverRender`: the bone is a helper and is not drawn.
+    pub never_render: bool,
+    /// Legacy `bind_pose_rotation`: rotates this bone's own cubes about its
+    /// pivot (children keep their modelled positions).
+    pub bind_pose_rotation: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +130,8 @@ fn parse_bones(v: Option<&Value>) -> Result<Vec<Bone>, String> {
                 inflate: num(b.get("inflate")).unwrap_or(0.0),
                 cubes,
                 locators,
+                never_render: b.get("neverRender").and_then(Value::as_bool).unwrap_or(false),
+                bind_pose_rotation: vec3(b.get("bind_pose_rotation")),
             })
         })
         .collect()

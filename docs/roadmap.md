@@ -26,4 +26,5 @@ or real Bedrock data.
    encoding). Still to do: the player, entities, new chunks, compaction.
 6. **Older worlds**: block-state upgrade schemas, legacy sub-chunk formats.
 7. **Microsoft sign-in** for online servers.
-8. Entities, block entities, inventory, UI, sound, and the rest of gameplay.
+8. Entities (drawn from saved data; simulation, animation and saving to
+   do), block entities, inventory, UI, sound, and the rest of gameplay.

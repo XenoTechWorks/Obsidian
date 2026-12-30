@@ -11,6 +11,7 @@ publish.workspace = true
 obsidian-core.workspace = true
 obsidian-world.workspace = true
 obsidian-assets.workspace = true
+glam.workspace = true
 
 [lints]
 workspace = true

@@ -77,5 +77,6 @@ ticks a second; `T` adds an hour; `--time`, `--freeze-time` set it.
 ## Not done yet
 
 Bloom, volumetric light, screen-space reflections (water reflects only the
-sky), underwater view effects, rain and snow, animated textures, entity and
-particle rendering.
+sky), underwater view effects, rain and snow, animated textures, particles. Entities are drawn in the
+opaque pass (and the shadow map) with the same lighting, shadows and fog as
+terrain; blended entity materials go before translucent terrain.

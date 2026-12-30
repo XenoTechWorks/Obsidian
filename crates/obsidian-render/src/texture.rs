@@ -1,4 +1,4 @@
-//! The block texture array on the GPU.
+//! Texture arrays on the GPU: block textures and entity textures.
 
 use ash::vk;
 use obsidian_assets::TextureArray;
@@ -20,9 +20,14 @@ impl GpuTextures {
     /// Uploads every layer and builds mipmaps with blits. Blocks until the
     /// upload finishes (texture uploads are rare).
     pub fn upload(ctx: &Context, pool: vk::CommandPool, array: &TextureArray) -> Result<Self> {
-        let size = array.size();
+        Self::upload_layers(ctx, pool, array.size(), array.layers.len(), array.bytes(), "block textures")
+    }
+
+    /// Uploads `layers` square RGBA8 layers of `size` texels, back to back
+    /// in `bytes`.
+    pub fn upload_layers(ctx: &Context, pool: vk::CommandPool, size: u32, layers: usize, mut bytes: Vec<u8>, name: &str) -> Result<Self> {
         let max_layers = ctx.limits.max_image_array_layers as usize;
-        let mut layers = array.layers.len().max(1);
+        let mut layers = layers.max(1);
         if layers > max_layers {
             tracing::warn!(layers, max_layers, "more texture layers than the GPU allows; extra layers are dropped");
             layers = max_layers;
@@ -43,9 +48,8 @@ impl GpuTextures {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        let image = Image::new(ctx, &info, vk::ImageViewType::TYPE_2D_ARRAY, vk::ImageAspectFlags::COLOR, "block textures")?;
+        let image = Image::new(ctx, &info, vk::ImageViewType::TYPE_2D_ARRAY, vk::ImageAspectFlags::COLOR, name)?;
 
-        let mut bytes = array.bytes();
         let layer_bytes = (size * size * 4) as usize;
         bytes.truncate(layers * layer_bytes);
         if bytes.is_empty() {
@@ -145,7 +149,7 @@ impl GpuTextures {
             .address_mode_w(vk::SamplerAddressMode::REPEAT)
             .max_lod(mips as f32);
         let sampler = unsafe { d.create_sampler(&sampler_info, None)? };
-        tracing::debug!(layers, mips, "uploaded block textures");
+        tracing::debug!(layers, mips, "uploaded {name}");
         Ok(Self { image, sampler, layers: l })
     }
 

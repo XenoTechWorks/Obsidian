@@ -37,7 +37,7 @@ enum Job {
 }
 
 enum Done {
-    Loaded(ChunkPos, Option<ChunkColumn>),
+    Loaded(ChunkPos, Option<ChunkColumn>, Vec<obsidian_level::Actor>),
     Meshed(ChunkPos, Vec<(i8, SectionMesh)>, usize, f64),
 }
 
@@ -59,6 +59,8 @@ pub struct StreamStats {
 
 pub struct Streamer {
     pub map: ChunkMap,
+    /// Actors saved in each loaded column.
+    pub actors: HashMap<ChunkPos, Vec<obsidian_level::Actor>>,
     source: Arc<Source>,
     registry: Arc<BlockRegistry>,
     jobs: Sender<Job>,
@@ -98,6 +100,7 @@ impl Streamer {
         }
         Self {
             map: ChunkMap::new(Dimension::Overworld),
+            actors: HashMap::new(),
             source,
             registry,
             jobs: job_tx,
@@ -143,6 +146,23 @@ impl Streamer {
             // Kept for the next attempt.
             Err(e) => tracing::error!("saving the world failed: {e}"),
         }
+    }
+
+    /// A loaded column with its neighbours, once every neighbour the world
+    /// has is loaded too.
+    pub fn neighborhood(&self, p: ChunkPos) -> Option<Neighborhood> {
+        let mut columns: [[Option<Arc<ChunkColumn>>; 3]; 3] = Default::default();
+        for dz in -1..=1i32 {
+            for dx in -1..=1i32 {
+                let n = p.offset(dx, dz);
+                match self.map.get(n) {
+                    Some(c) => columns[(dz + 1) as usize][(dx + 1) as usize] = Some(c.clone()),
+                    None if (dx, dz) == (0, 0) || self.source.has(n) => return None,
+                    None => {}
+                }
+            }
+        }
+        Some(Neighborhood { columns })
     }
 
     pub fn registry(&self) -> &Arc<BlockRegistry> {
@@ -205,11 +225,14 @@ impl Streamer {
     pub fn update(&mut self, center: ChunkPos, renderer: &mut Renderer) {
         for done in self.done.try_iter().collect::<Vec<_>>() {
             match done {
-                Done::Loaded(pos, column) => {
+                Done::Loaded(pos, column, actors) => {
                     self.loading.remove(&pos);
                     match column {
                         Some(c) => {
                             self.map.insert(c);
+                            if !actors.is_empty() {
+                                self.actors.insert(pos, actors);
+                            }
                         }
                         None => self.load_errors += 1,
                     }
@@ -248,6 +271,7 @@ impl Streamer {
         }
         for pos in far {
             self.map.remove(pos);
+            self.actors.remove(&pos);
             self.dirty.remove(&pos);
             if let Some(ys) = self.meshed.remove(&pos) {
                 for y in ys {
@@ -315,17 +339,23 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, source: Arc<Source>, registry
     for job in jobs {
         let result = match job {
             Job::Load(pos) => {
-                let column = match &*source {
-                    Source::Generator(g) => Some(g.generate(pos)),
+                let (column, actors) = match &*source {
+                    Source::Generator(g) => (Some(g.generate(pos)), Vec::new()),
                     Source::Level { world, .. } => match world.load_column(pos, Dimension::Overworld, &registry) {
-                        Ok(c) => c,
+                        Ok(c) => {
+                            let actors = world.actors(pos, Dimension::Overworld).unwrap_or_else(|e| {
+                                tracing::warn!(?pos, "cannot load actors: {e}");
+                                Vec::new()
+                            });
+                            (c, actors)
+                        }
                         Err(e) => {
                             tracing::warn!(?pos, "cannot load chunk: {e}");
-                            None
+                            (None, Vec::new())
                         }
                     },
                 };
-                Done::Loaded(pos, column)
+                Done::Loaded(pos, column, actors)
             }
             Job::Mesh(pos, hood, ys) => {
                 let t = std::time::Instant::now();

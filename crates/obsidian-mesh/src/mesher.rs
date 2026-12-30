@@ -307,6 +307,24 @@ impl Ctx<'_> {
     }
 }
 
+/// Sky and block light over one section's light region (the section plus
+/// 16 blocks on each side; see [`light`]), as the mesher computes it.
+pub fn section_light(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, textures: &TextureSet) -> LightVolume {
+    let region = gather(n, section_y);
+    let mut cache = Cache { registry, textures, infos: Vec::new() };
+    let mut opacity = vec![0u8; R * R * R];
+    let mut emit = vec![0u8; R * R * R];
+    for (i, id) in region.ids.iter().enumerate() {
+        if !id.is_air() {
+            let info = cache.info(*id);
+            opacity[i] = info.opacity;
+            emit[i] = info.emit;
+        }
+    }
+    let sky_in = sky_entering(n, section_y, &mut cache);
+    light::compute(&opacity, &emit, &sky_in)
+}
+
 /// Builds the mesh of one sub-chunk. Returns `None` if nothing is visible.
 pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, textures: &TextureSet, biomes: &BiomeTable) -> Option<SectionMesh> {
     let sub = n.center().subchunk(section_y)?;
