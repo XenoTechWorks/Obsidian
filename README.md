@@ -8,8 +8,10 @@ Obsidian is not a launcher, emulator, compatibility layer or fork of any
 other project, and contains no Mojang code or assets. Game assets are
 imported at run time from a copy of Bedrock you own.
 
-> **Early development.** Obsidian can open Bedrock worlds read-only and fly
-> around them; it cannot join servers or play yet. See
+> **Early development.** Obsidian can open Bedrock worlds read-only, render
+> them with lighting and block models, and let you walk around and break or
+> place blocks in memory. It cannot join servers yet (Bedrock 1.26 servers
+> use a WebRTC transport Obsidian does not implement). See
 > [docs/status.md](docs/status.md) for exactly what works.
 
 ![](docs/screenshot.png)
@@ -63,9 +65,11 @@ run or link anything from it. Without an installation, blocks are drawn with
 generated missing-texture patterns (one colour per block type). `--pack
 <dir>` adds your own resource packs on top. `--help` lists every option.
 
-Controls: click to capture the mouse, Esc to release; WASD to move,
-Space/Shift for up/down, Ctrl for speed, mouse wheel to change speed, F2 for
-a screenshot.
+Controls: click to capture the mouse, Esc to release. F switches between
+flying (WASD, Space/Shift up/down, Ctrl faster, wheel for speed) and walking
+(WASD, Space jump, Ctrl sprint). Left click breaks a block, right click
+places the selected one (1-9), middle click picks; edits are not saved. F2
+takes a screenshot. `--benchmark <secs>` prints performance numbers.
 
 ## Repository layout
 
@@ -78,7 +82,8 @@ a screenshot.
 | `crates/obsidian-leveldb` | read-only reader for Mojang's LevelDB fork |
 | `crates/obsidian-level` | Bedrock world reader |
 | `crates/obsidian-assets` | installation discovery, pack stacks, `.brarchive`, block textures, biome colours, entity geometry |
-| `crates/obsidian-mesh` | sub-chunk meshing |
+| `crates/obsidian-mesh` | sub-chunk meshing and lighting |
+| `crates/obsidian-net` | RakNet client, first game packets, NetherNet detection |
 | `crates/obsidian-render` | Vulkan renderer (ash) |
 | `crates/obsidian-platform` | window and input (winit) |
 | `docs/` | [architecture](docs/architecture.md), [status](docs/status.md), [roadmap](docs/roadmap.md), [research notes](docs/research/) |

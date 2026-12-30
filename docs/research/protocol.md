@@ -1,6 +1,8 @@
 # Bedrock network protocol: research notes
 
-Status: **research only, nothing implemented yet.** Items marked *(verify)*
+Status: `obsidian-net` implements RakNet and the first game exchange, but
+**BDS 1.26 does not speak RakNet** (see the next section), so Obsidian cannot
+yet connect to the server version it targets. Items marked *(verify)*
 come from community sources or memory and must be checked against
 Mojang's published protocol docs and packet captures against the reference
 server before code relies on them.
@@ -23,6 +25,31 @@ Mojang publishes machine-readable protocol documentation per release:
 (tags look like `v1.26.70`; the in-game number is `26.70`). It should be the
 source of truth for packet IDs and field layouts, ideally consumed by a code
 generator so a protocol bump is a data update rather than hand edits.
+
+## Transport in 1.26: NetherNet (verified against BDS 1.26.71.1)
+
+The 1.26 dedicated server no longer listens for RakNet on UDP `server-port`:
+
+* **TCP `server-port`**: an HTTP server for signaling (`HttpServer:
+  dispatching {method} {path}` in the server log; `GET /` gives 404). The
+  binary's strings show SDP (`application/sdp`, `ice-ufrag`) and an
+  identity assertion carried in the SDP (`a=identity`, an envelope with an
+  `assertion` field): a WHIP-like offer/answer exchange.
+* **UDP `server-udp-ports`** (default: `server-port`): WebRTC (ICE, DTLS,
+  SCTP data channels) carrying the game packets. The server's own
+  documentation (`bedrock_server_how_to.html`, "Network Configuration")
+  describes this split.
+* **UDP 7551**: LAN discovery.
+
+`obsidian connect <host:port>` detects this (it gets an HTTP reply on TCP)
+and says so instead of attempting RakNet. Next steps: find the signaling
+path and request format (packet capture between the MCPELauncher client and
+BDS), then choose between a WebRTC stack (`webrtc-rs`, or `str0m`) and an
+own ICE/DTLS/SCTP implementation. The game-packet layer below (batches,
+NetworkSettings, Login) is expected to ride on the data channel *(verify)*.
+
+The RakNet description below still applies to older releases and to
+third-party servers.
 
 ## Layers
 

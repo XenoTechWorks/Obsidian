@@ -16,6 +16,7 @@ obsidian-assets.workspace = true
 obsidian-mesh.workspace = true
 obsidian-platform.workspace = true
 obsidian-render.workspace = true
+obsidian-net.workspace = true
 glam.workspace = true
 crossbeam-channel.workspace = true
 anyhow.workspace = true

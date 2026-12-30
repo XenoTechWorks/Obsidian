@@ -49,6 +49,8 @@ USAGE:
     obsidian [OPTIONS]
     obsidian info <WORLD_DIR>
     obsidian assets [--assets <DIR>] [--world <DIR>]   Report what the asset importer finds
+    obsidian connect <HOST[:PORT]>   Ping a server and run the first connection steps
+                                     (RakNet + network settings; login is not implemented)
 
 WORLD (pick one; default is --test-terrain):
     --world <DIR>          Open a Bedrock world folder (contains level.dat and db/), read-only
@@ -548,6 +550,49 @@ fn report_benchmark(b: &mut Bench, s: &streaming::StreamStats, secs: f64, triang
     println!("  memory         {:.0} MiB resident", rss_kb as f64 / 1024.0);
 }
 
+fn connect(addr: &str) -> Result<()> {
+    use obsidian_core::version::{TARGET_PROTOCOL, TARGET_VERSION};
+    use obsidian_net::{game, raknet};
+    let timeout = Duration::from_secs(5);
+    // Since 1.26, BDS signals over HTTP on TCP server-port and carries the game
+    // over WebRTC ("NetherNet"). Detect that before trying RakNet.
+    if let Some(sock) = std::net::ToSocketAddrs::to_socket_addrs(addr)?.next()
+        && let Ok(mut tcp) = std::net::TcpStream::connect_timeout(&sock, Duration::from_secs(2))
+    {
+        use std::io::{Read, Write};
+        tcp.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let _ = tcp.write_all(b"GET / HTTP/1.1\r\nHost: obsidian\r\nConnection: close\r\n\r\n");
+        let mut head = [0u8; 16];
+        let n = tcp.read(&mut head).unwrap_or(0);
+        if head[..n].starts_with(b"HTTP/") {
+            println!("{addr}: answers HTTP on TCP: a NetherNet server (WebRTC transport with HTTP/SDP signaling, Bedrock 1.26+).");
+            println!("Obsidian does not implement NetherNet yet, so it cannot connect to this server. See docs/research/protocol.md.");
+            return Ok(());
+        }
+    }
+    let pong = raknet::ping(addr, timeout)?;
+    println!("{addr}: {} \"{}\" version {} protocol {} ({} / {} players, world \"{}\", {})", pong.edition, pong.motd, pong.version, pong.protocol.map_or("?".into(), |p| p.to_string()), pong.players.unwrap_or(0), pong.max_players.unwrap_or(0), pong.level_name, pong.game_mode);
+    if pong.protocol != Some(TARGET_PROTOCOL as u32) {
+        println!("note: Obsidian targets {TARGET_VERSION} (protocol {TARGET_PROTOCOL})");
+    }
+    let mut conn = raknet::Connection::connect(addr, timeout)?;
+    println!("RakNet: connected (server guid {}, MTU {})", conn.server_guid, conn.mtu);
+    let settings = game::request_network_settings(&mut conn, TARGET_PROTOCOL as u32)?;
+    println!(
+        "NetworkSettings: compression {} above {} bytes, client throttle {}",
+        match settings.compression_algorithm {
+            0 => "zlib".to_string(),
+            1 => "snappy".to_string(),
+            0xffff => "none".to_string(),
+            a => format!("algorithm {a}"),
+        },
+        settings.compression_threshold,
+        settings.client_throttle
+    );
+    println!("Stopping here: the Login packet (signed identity chain) is not implemented yet.");
+    Ok(())
+}
+
 fn srgb_to_linear(c: [u8; 3]) -> [f32; 3] {
     c.map(|v| {
         let v = f32::from(v) / 255.0;
@@ -615,6 +660,14 @@ fn main() -> Result<()> {
         argv.next();
         obsidian_log::init(None)?;
         return assets::report(argv);
+    }
+    if argv.peek().map(String::as_str) == Some("connect") {
+        argv.next();
+        let mut addr = argv.next().context("usage: obsidian connect <host[:port]>")?;
+        if !addr.contains(':') {
+            addr.push_str(":19132");
+        }
+        return connect(&addr);
     }
     if argv.peek().map(String::as_str) == Some("info") {
         argv.next();

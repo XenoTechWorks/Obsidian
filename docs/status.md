@@ -8,14 +8,14 @@ Target release: Bedrock **26.71** (BDS 1.26.71.1, protocol 2259).
 | Area | Implemented | Not yet |
 |---|---|---|
 | Window and input | winit (Wayland, X11), keyboard, mouse look with pointer lock, resize | gamepad, touch, text input, key rebinding |
-| Rendering | Vulkan 1.3, swapchain recreation, depth, texture array with mips, opaque + alpha-tested + blended passes, per-block biome tints, grass overlay masks, axis-rotated logs, frustum culling, fog, screenshot capture | Bedrock lighting (sky/block light), biome colour blending, animated textures, entities, particles, UI, clouds, sky |
+| Rendering | Vulkan 1.3, swapchain recreation, depth, texture array with mips, opaque + alpha-tested + blended passes, per-block biome tints blended over 5x5, grass overlay masks, axis-rotated logs, sky + block light with smooth lighting and AO, frustum culling, fog, screenshot capture | day/night cycle, animated textures, entities, particles, UI/HUD, clouds, sky |
 | World model | block-state registry, Bedrock-layout paletted storage (all widths), multi-layer sub-chunks, per-sub-chunk biomes, columns, chunk map | block entities, entities, heightmaps, ticking |
-| Block geometry | full cubes, cutout cubes (leaves), translucent cubes, cross plants, liquids (flat 14/16 top) | every other shape (slabs, stairs, fences, doors, torches, ...): skipped, listed in `obsidian_world::shape` |
+| Block geometry | cubes, crosses, liquids, and state-driven box models: slabs, stairs (with corners), fences, walls, panes/bars, carpets, snow layers, buttons, ladders, vines, torches, lanterns, candles, chests, chains, flat plants, rails, hoppers, cactus, farmland/paths and more | doors, trapdoors, fence gates, beds, signs, heads, anvils, cauldrons, bells, ...: listed as `Unsupported` in `obsidian_world::shape`, not drawn and not solid |
 | World files | read-only Mojang LevelDB (log, MANIFEST, tables, zlib/raw deflate), `level.dat`, chunk discovery, SubChunkPrefix formats 1/8/9, `Data3D` biomes | writing, legacy formats (pre-1.2.13), `Data2D` biomes, block-state upgrades for old worlds, block entities, actors |
 | Assets | installation discovery (MCPELauncher, `$OBSIDIAN_BEDROCK_DIR`, `--assets`), version detection, versioned pack stacks + user packs, `.brarchive`, block textures/variants/overlays, materials from alpha, biome colours, entity geometry and animation parsing | rendering entities, sounds (`.fsb` not decoded), particles, UI, languages, flipbook animation, PBR texture sets, world packs |
 | World generation | Bedrock default superflat layers; engine test terrain (not vanilla) | vanilla world generation |
-| Networking | none | RakNet, login, encryption, all packets |
-| Gameplay | free-fly camera | physics, player, inventory, everything else |
+| Networking | RakNet client (ping, handshake, ACKs, ordering, splits) and RequestNetworkSettings/NetworkSettings, unit-tested only; detection of 1.26 NetherNet servers | **NetherNet/WebRTC, which BDS 1.26 requires**; login, encryption, compression, all gameplay packets |
+| Gameplay | free-fly camera; walking with gravity, jumping, sprinting, step-up and collision against block models; breaking, placing and picking blocks (in memory only) | survival rules, inventory, HUD, entities, sound, saving, everything else |
 
 ## Verified against real Bedrock data
 
@@ -31,6 +31,11 @@ Target release: Bedrock **26.71** (BDS 1.26.71.1, protocol 2259).
   (`crates/obsidian-assets/tests/biome_ids.rs`).
 * Every entity geometry (244 models) and animation file (542 animations) in
   the client stack parses.
+
+Performance (`--benchmark 10 --no-vsync`, RX 9060 XT, 4 mesh threads):
+engine test terrain at view distance 12, about 3,270 fps average, 0.25 ms
+median frame, 2.6 ms p99, 168 sections meshed per second while flying,
+3.4 ms per section on a worker (lighting is most of it), 67 MiB resident.
 
 Not done: a pixel comparison with the real client. Visual checks so far are
 screenshots of the same world compared by eye; lighting, biome blending and

@@ -6,14 +6,15 @@ or real Bedrock data.
 1. **Foundation** (this milestone): workspace, Vulkan renderer, input,
    camera, chunk storage, meshing, read-only world loading, asset import.
 2. **Correct visuals for loaded worlds**
-   * Sky light and block light (propagation like Bedrock's), smooth lighting.
-   * Shapes: slabs, stairs, fences, walls, panes, doors, torches, plants on
-     the shape table; block-state-driven rotation for the rest (logs done).
+   * Day/night sky light scaling; light updates beyond re-meshing.
+   * Remaining shapes: doors, trapdoors, fence gates, beds, signs, heads, ...
    * Waterlogging (layer 1) and liquid levels/flow heights.
    * Animated textures (`flipbook_textures.json`).
-   * Biome colour blending; side-by-side comparison with the client.
+   * Side-by-side comparison with the client.
 3. **Networking, offline mode**
-   * RakNet client (evaluate `tokio-raknet`, else own).
+   * NetherNet: the 1.26 transport (HTTP/SDP signaling + WebRTC data
+     channels). Capture the client <-> BDS handshake first.
+   * RakNet client: done for older/third-party servers (untested live).
    * Game packet framing, compression negotiation, login with a self-signed
      chain, encryption handshake.
    * Protocol definitions generated from Mojang's bedrock-protocol-docs.

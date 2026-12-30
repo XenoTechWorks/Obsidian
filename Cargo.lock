@@ -1069,6 +1069,7 @@ dependencies = [
  "obsidian-level",
  "obsidian-log",
  "obsidian-mesh",
+ "obsidian-net",
  "obsidian-platform",
  "obsidian-render",
  "obsidian-world",
@@ -1135,6 +1136,13 @@ dependencies = [
 
 [[package]]
 name = "obsidian-nbt"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.27",
+]
+
+[[package]]
+name = "obsidian-net"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.27",
