@@ -38,7 +38,7 @@ enum Job {
 
 enum Done {
     Loaded(ChunkPos, Option<ChunkColumn>),
-    Meshed(ChunkPos, Vec<(i8, SectionMesh)>),
+    Meshed(ChunkPos, Vec<(i8, SectionMesh)>, usize, f64),
 }
 
 pub fn mesh_id(pos: ChunkPos, y: i8) -> MeshId {
@@ -52,6 +52,9 @@ pub struct StreamStats {
     pub loading: usize,
     pub meshing: usize,
     pub load_errors: usize,
+    /// Sections meshed since start, and worker time spent on them.
+    pub sections_meshed: usize,
+    pub mesh_ms_total: f64,
 }
 
 pub struct Streamer {
@@ -64,9 +67,14 @@ pub struct Streamer {
     meshing: HashSet<ChunkPos>,
     /// Columns with meshes uploaded, and the section Ys that have one.
     meshed: HashMap<ChunkPos, Vec<i8>>,
+    /// Meshed columns to rebuild after an edit (light reaches 15 blocks, so
+    /// the neighbours of an edited column are included).
+    dirty: HashSet<ChunkPos>,
     view_distance: i32,
     load_errors: usize,
     max_in_flight: usize,
+    sections_meshed: usize,
+    mesh_ms_total: f64,
 }
 
 impl Streamer {
@@ -91,6 +99,9 @@ impl Streamer {
             loading: HashSet::new(),
             meshing: HashSet::new(),
             meshed: HashMap::new(),
+            dirty: HashSet::new(),
+            sections_meshed: 0,
+            mesh_ms_total: 0.0,
             view_distance,
             load_errors: 0,
             max_in_flight: threads * 4,
@@ -108,6 +119,8 @@ impl Streamer {
             loading: self.loading.len(),
             meshing: self.meshing.len(),
             load_errors: self.load_errors,
+            sections_meshed: self.sections_meshed,
+            mesh_ms_total: self.mesh_ms_total,
         }
     }
 
@@ -130,6 +143,24 @@ impl Streamer {
         self.meshed.iter().map(|(p, ys)| (*p, ys.as_slice()))
     }
 
+    /// Changes a block in memory (worlds are opened read-only; nothing is
+    /// saved) and schedules the affected meshes for rebuilding.
+    pub fn set_block(&mut self, pos: obsidian_core::BlockPos, block: obsidian_world::BlockId) -> bool {
+        if !self.map.set_block(pos, block) {
+            return false;
+        }
+        let c = pos.chunk();
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let p = c.offset(dx, dz);
+                if self.meshed.contains_key(&p) {
+                    self.dirty.insert(p);
+                }
+            }
+        }
+        true
+    }
+
     /// Per-frame update: apply finished work, queue new work around `center`.
     pub fn update(&mut self, center: ChunkPos, renderer: &mut Renderer) {
         for done in self.done.try_iter().collect::<Vec<_>>() {
@@ -143,8 +174,10 @@ impl Streamer {
                         None => self.load_errors += 1,
                     }
                 }
-                Done::Meshed(pos, sections) => {
+                Done::Meshed(pos, sections, count, ms) => {
                     self.meshing.remove(&pos);
+                    self.sections_meshed += count;
+                    self.mesh_ms_total += ms;
                     if !self.map.contains(pos) {
                         continue; // unloaded while meshing
                     }
@@ -171,6 +204,7 @@ impl Streamer {
         let far: Vec<ChunkPos> = self.map.positions().filter(|p| p.chebyshev(center) > r + 2).collect();
         for pos in far {
             self.map.remove(pos);
+            self.dirty.remove(&pos);
             if let Some(ys) = self.meshed.remove(&pos) {
                 for y in ys {
                     renderer.remove_mesh(mesh_id(pos, y));
@@ -197,11 +231,12 @@ impl Streamer {
             let _ = self.jobs.send(Job::Load(p));
         }
 
-        // Mesh: loaded columns within view whose neighbours are all resolved.
+        // Mesh: loaded columns within view whose neighbours are all resolved;
+        // edited columns first.
         let mut ready: Vec<ChunkPos> = self
             .map
             .positions()
-            .filter(|p| p.chebyshev(center) <= r && !self.meshed.contains_key(p) && !self.meshing.contains(p))
+            .filter(|p| p.chebyshev(center) <= r && (!self.meshed.contains_key(p) || self.dirty.contains(p)) && !self.meshing.contains(p))
             .filter(|p| {
                 (-1..=1).all(|dz| (-1..=1).all(|dx| {
                     let n = p.offset(dx, dz);
@@ -209,11 +244,12 @@ impl Streamer {
                 }))
             })
             .collect();
-        ready.sort_by_key(|p| (p.x - center.x).pow(2) + (p.z - center.z).pow(2));
+        ready.sort_by_key(|p| (!self.dirty.contains(p), (p.x - center.x).pow(2) + (p.z - center.z).pow(2)));
         for p in ready {
-            if self.loading.len() + self.meshing.len() >= self.max_in_flight {
+            if self.loading.len() + self.meshing.len() >= self.max_in_flight && !self.dirty.contains(&p) {
                 break;
             }
+            self.dirty.remove(&p);
             let mut columns: [[Option<Arc<ChunkColumn>>; 3]; 3] = Default::default();
             for dz in -1..=1i32 {
                 for dx in -1..=1i32 {
@@ -248,8 +284,10 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, source: Arc<Source>, registry
                 Done::Loaded(pos, column)
             }
             Job::Mesh(pos, hood, ys) => {
+                let t = std::time::Instant::now();
+                let count = ys.len();
                 let meshes = ys.into_iter().filter_map(|y| mesh_section(&hood, y, &registry, &textures, &biomes).map(|m| (y, m))).collect();
-                Done::Meshed(pos, meshes)
+                Done::Meshed(pos, meshes, count, t.elapsed().as_secs_f64() * 1000.0)
             }
         };
         if done.send(result).is_err() {

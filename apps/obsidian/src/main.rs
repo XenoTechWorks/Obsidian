@@ -10,6 +10,7 @@
 mod assets;
 mod camera;
 mod frustum;
+mod player;
 mod streaming;
 
 use std::collections::HashSet;
@@ -20,6 +21,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use glam::{DVec3, Vec3};
 use obsidian_assets::TextureSet;
+use obsidian_core::BlockPos;
+use obsidian_world::{BlockId, BlockShape, BlockState, StateValue};
+use player::{Collision, Player};
 use obsidian_assets::biome::BiomeTable;
 use obsidian_core::{ChunkPos, Dimension};
 use obsidian_platform::winit::application::ApplicationHandler;
@@ -70,6 +74,7 @@ RENDERING:
     --validation           Enable the Vulkan validation layer (default in debug builds)
     --no-validation        Disable it
     --capture <FILE.png>   Save a screenshot once the view has loaded, then exit
+    --benchmark <SECS>     Fly forward for SECS seconds, print frame and meshing statistics, exit
     --size <WxH>           Window size [default: 1280x720]
 
 OTHER:
@@ -77,8 +82,12 @@ OTHER:
     --log-file <FILE>      Also write the log to a file (filter: OBSIDIAN_LOG)
 
 CONTROLS:
-    Click to capture the mouse, Esc to release. WASD move, Space/Shift up/down,
-    Ctrl faster, mouse wheel changes speed, F2 screenshot.
+    Click to capture the mouse, Esc to release. F toggles flying/walking.
+    Flying: WASD move, Space/Shift up/down, Ctrl faster, wheel changes speed.
+    Walking: WASD, Space jump, Ctrl sprint.
+    Left click breaks the targeted block, right click places the selected one,
+    middle click picks it; 1-9 select a block. Edits stay in memory only.
+    F2 screenshot.
 ";
 
 enum WorldChoice {
@@ -99,6 +108,7 @@ struct Args {
     vsync: bool,
     validation: bool,
     capture: Option<PathBuf>,
+    benchmark: Option<f32>,
     size: (u32, u32),
     threads: usize,
     log_file: Option<PathBuf>,
@@ -117,6 +127,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         vsync: true,
         validation: cfg!(debug_assertions),
         capture: None,
+        benchmark: None,
         size: (1280, 720),
         threads: std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4)),
         log_file: None,
@@ -159,6 +170,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--validation" => a.validation = true,
             "--no-validation" => a.validation = false,
             "--capture" => a.capture = Some(value()?.into()),
+            "--benchmark" => a.benchmark = Some(value()?.parse()?),
             "--size" => {
                 let v = value()?;
                 let (w, h) = v.split_once('x').context("--size takes WxH")?;
@@ -210,6 +222,29 @@ struct App {
     capture_requested: bool,
     snap_to_surface: bool,
     error: Option<anyhow::Error>,
+    player: Player,
+    hotbar: Vec<BlockState>,
+    selected: usize,
+    target: Option<(BlockPos, [i32; 3])>,
+    bench: Option<Bench>,
+}
+
+/// Block choices for 1-9.
+fn default_hotbar() -> Vec<BlockState> {
+    let slab = BlockState::new("minecraft:oak_slab", vec![("minecraft:vertical_half".into(), StateValue::String("bottom".into()))]);
+    let torch = BlockState::new("minecraft:torch", vec![("torch_facing_direction".into(), StateValue::String("top".into()))]);
+    let mut v: Vec<BlockState> = ["stone", "dirt", "oak_planks", "cobblestone", "glass", "oak_log"].iter().map(|n| BlockState::simple(&format!("minecraft:{n}"))).collect();
+    v.push(torch);
+    v.push(slab);
+    v.push(BlockState::simple("minecraft:oak_fence"));
+    v
+}
+
+#[derive(Default)]
+struct Bench {
+    frame_ms: Vec<f32>,
+    started: Option<Instant>,
+    sections_at_start: usize,
 }
 
 impl App {
@@ -217,6 +252,8 @@ impl App {
         let assets::Loaded { textures, biomes } = assets::load(args.assets.as_deref(), args.no_assets, &args.packs)?;
         let (pos, look) = (args.pos, args.look);
         let camera = Camera::new(pos.unwrap_or(DVec3::new(0.5, 100.0, 0.5)), look.map_or(-45.0, |l| l.0), look.map_or(25.0, |l| l.1));
+        let camera_eye = camera.position;
+        let args_bench = args.benchmark.is_some();
         Ok(Self {
             args,
             window: None,
@@ -237,6 +274,11 @@ impl App {
             capture_requested: false,
             snap_to_surface: pos.is_none(),
             error: None,
+            player: Player::new(camera_eye),
+            hotbar: default_hotbar(),
+            selected: 0,
+            target: None,
+            bench: args_bench.then(Bench::default),
         })
     }
 
@@ -307,15 +349,33 @@ impl App {
         if self.input.scroll() != 0.0 {
             self.speed = (self.speed * 1.2f32.powf(self.input.scroll())).clamp(1.0, 500.0);
         }
+        if self.input.pressed(KeyCode::KeyF) {
+            self.player.flying = !self.player.flying;
+            self.player.vel = DVec3::ZERO;
+        }
+        for (i, key) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9].iter().enumerate() {
+            if self.input.pressed(*key) && i < self.hotbar.len() {
+                self.selected = i;
+            }
+        }
         let (forward, right) = self.camera.flat_axes();
         let mut wish = Vec3::ZERO;
+        let mut flat = Vec3::ZERO;
         for (key, dir) in [(KeyCode::KeyW, forward), (KeyCode::KeyS, -forward), (KeyCode::KeyD, right), (KeyCode::KeyA, -right), (KeyCode::Space, Vec3::Y), (KeyCode::ShiftLeft, Vec3::NEG_Y)] {
             if self.input.held(key) {
                 wish += dir;
+                if dir.y == 0.0 {
+                    flat += dir;
+                }
             }
         }
-        if wish != Vec3::ZERO {
-            let boost = if self.input.held(KeyCode::ControlLeft) { 4.0 } else { 1.0 };
+        if self.bench.is_some() {
+            wish = forward;
+        }
+        let edit_click = (self.grabbed && self.input.mouse_pressed(MouseButton::Left), self.grabbed && self.input.mouse_pressed(MouseButton::Right), self.grabbed && self.input.mouse_pressed(MouseButton::Middle));
+        let (jump, sprint) = (self.input.held(KeyCode::Space), self.input.held(KeyCode::ControlLeft));
+        if self.player.flying && wish != Vec3::ZERO {
+            let boost = if sprint { 4.0 } else { 1.0 };
             self.camera.position += (wish.normalize() * self.speed * boost * dt).as_dvec3();
         }
         if self.input.pressed(KeyCode::F2) {
@@ -329,6 +389,37 @@ impl App {
         let streamer = self.streamer.as_mut().unwrap();
         let renderer = self.renderer.as_mut().unwrap();
         streamer.update(center, renderer);
+
+        // Walking physics, then block targeting and edits.
+        if self.player.flying {
+            self.player = Player::new(self.camera.position);
+        } else {
+            let mut col = Collision::new(streamer.registry());
+            let loaded = streamer.map.contains(center);
+            self.player.update(f64::from(dt), flat, jump, sprint, &streamer.map, &mut col, loaded);
+            self.camera.position = self.player.eye();
+        }
+        let registry = streamer.registry().clone();
+        self.target = player::raycast(&streamer.map, &registry, self.camera.position, self.camera.forward().as_dvec3(), player::REACH);
+        if let Some((pos, normal)) = self.target {
+            let (brk, place, pick) = edit_click;
+            if brk {
+                streamer.set_block(pos, BlockId::AIR);
+            } else if place {
+                let at = BlockPos::new(pos.x + normal[0], pos.y + normal[1], pos.z + normal[2]);
+                let id = registry.intern(self.hotbar[self.selected].clone());
+                let cell = player::Box3 { min: DVec3::new(at.x.into(), at.y.into(), at.z.into()), max: DVec3::new((at.x + 1).into(), (at.y + 1).into(), (at.z + 1).into()) };
+                let mut col = Collision::new(&registry);
+                let solid = !col.boxes(id).is_empty();
+                let inside = solid && !self.player.flying && self.player.aabb().intersects(&cell);
+                let replaceable = matches!(registry.shape(streamer.map.block(at)), BlockShape::Air | BlockShape::Liquid | BlockShape::Cross);
+                if !inside && replaceable {
+                    streamer.set_block(at, id);
+                }
+            } else if pick && let Some(state) = registry.state(streamer.map.block(pos)) {
+                self.hotbar[self.selected] = state;
+            }
+        }
 
         if self.snap_to_surface {
             if let Some(col) = streamer.map.get(center) {
@@ -394,6 +485,25 @@ impl App {
             }
         }
 
+        if let Some(b) = &mut self.bench {
+            let s = streamer.stats();
+            match b.started {
+                // Start timing once the initial view has loaded.
+                None if streamer.settled(center) => {
+                    b.started = Some(Instant::now());
+                    b.sections_at_start = s.sections_meshed;
+                }
+                None => {}
+                Some(t0) => {
+                    b.frame_ms.push(dt * 1000.0);
+                    if t0.elapsed().as_secs_f32() >= self.args.benchmark.unwrap_or(0.0) {
+                        report_benchmark(b, &s, t0.elapsed().as_secs_f64(), renderer.stats().triangles, &self.args);
+                        event_loop.exit();
+                    }
+                }
+            }
+        }
+
         // Title bar stats.
         self.frames += 1;
         let elapsed = self.title_timer.elapsed();
@@ -403,8 +513,12 @@ impl App {
             let r = renderer.stats();
             let p = self.camera.position;
             window.set_title(&format!(
-                "Obsidian | {fps:.0} fps | {:.1} {:.1} {:.1} | yaw {:.0} pitch {:.0} | chunks {}/{} (queue {}+{}, {} failed) | draws {} | {:.1}k tris | {} blocks | speed {:.0}",
-                p.x, p.y, p.z, self.camera.yaw, self.camera.pitch, s.meshed, s.loaded, s.loading, s.meshing, s.load_errors, r.draws, r.triangles as f64 / 1000.0, streamer.registry().len(), self.speed
+                "Obsidian | {fps:.0} fps | {:.1} {:.1} {:.1} | yaw {:.0} pitch {:.0} | chunks {}/{} (queue {}+{}, {} failed) | draws {} | {:.1}k tris | {} blocks | {} | [{}] {} | target {}",
+                p.x, p.y, p.z, self.camera.yaw, self.camera.pitch, s.meshed, s.loaded, s.loading, s.meshing, s.load_errors, r.draws, r.triangles as f64 / 1000.0, streamer.registry().len(),
+                if self.player.flying { format!("flying {:.0}", self.speed) } else { "walking".to_string() },
+                self.selected + 1,
+                self.hotbar[self.selected].name().trim_start_matches("minecraft:"),
+                self.target.map_or("-".to_string(), |(b, _)| streamer.registry().with_state(streamer.map.block(b), |st| st.name().trim_start_matches("minecraft:").to_string()).unwrap_or_default())
             ));
             tracing::debug!(target: "obsidian::stats", "{}", window.title());
             self.frames = 0;
@@ -412,6 +526,26 @@ impl App {
         }
         Ok(())
     }
+}
+
+fn report_benchmark(b: &mut Bench, s: &streaming::StreamStats, secs: f64, triangles: u64, args: &Args) {
+    let mut ms = b.frame_ms.clone();
+    ms.sort_by(f32::total_cmp);
+    let pct = |p: f64| ms[((ms.len() - 1) as f64 * p) as usize];
+    let n = ms.len().max(1);
+    let avg = ms.iter().sum::<f32>() / n as f32;
+    let low1: f32 = ms[ms.len() - ms.len().div_ceil(100)..].iter().sum::<f32>() / ms.len().div_ceil(100) as f32;
+    let rss_kb = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| t.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+        .unwrap_or(0);
+    let sections = s.sections_meshed - b.sections_at_start;
+    println!("Obsidian benchmark ({secs:.1} s, view distance {}, {} worker threads, vsync {})", args.view_distance, args.threads, args.vsync);
+    println!("  frames         {} ({:.0} fps average, {:.0} fps 1% low)", ms.len(), 1000.0 / avg, 1000.0 / low1);
+    println!("  frame time     p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms", pct(0.5), pct(0.99), ms.last().copied().unwrap_or(0.0));
+    println!("  streaming      {} sections meshed ({:.0}/s), mean {:.2} ms per section on a worker", sections, sections as f64 / secs, s.mesh_ms_total / s.sections_meshed.max(1) as f64);
+    println!("  scene          {} columns loaded, {:.0}k triangles drawn in the last frame", s.loaded, triangles as f64 / 1000.0);
+    println!("  memory         {:.0} MiB resident", rss_kb as f64 / 1024.0);
 }
 
 fn srgb_to_linear(c: [u8; 3]) -> [f32; 3] {
