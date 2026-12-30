@@ -47,6 +47,7 @@ pub struct BiomeColors {
     pub foliage: [u8; 3],
     pub birch: [u8; 3],
     pub evergreen: [u8; 3],
+    pub dry_foliage: [u8; 3],
     pub water: [u8; 3],
     /// Water surface opacity, 0..1.
     pub water_alpha: f32,
@@ -58,6 +59,7 @@ const PLAINS: BiomeColors = BiomeColors {
     foliage: [0x77, 0xab, 0x2f],
     birch: [0x80, 0xa7, 0x55],
     evergreen: [0x61, 0x99, 0x61],
+    dry_foliage: [0xa3, 0x87, 0x5f],
     water: [0x44, 0xaf, 0xf5],
     water_alpha: 0.65,
 };
@@ -94,6 +96,7 @@ impl BiomeTable {
         let foliage_map = colormap("foliage");
         let birch_map = colormap("birch");
         let evergreen_map = colormap("evergreen");
+        let dry_map = colormap("dry_foliage");
         if grass_map.is_none() || foliage_map.is_none() {
             tracing::warn!("colormaps not found in the resource packs; biome colours use plains defaults");
         }
@@ -128,6 +131,7 @@ impl BiomeTable {
                 foliage: sample(&foliage_map, PLAINS.foliage),
                 birch: sample(&birch_map, PLAINS.birch),
                 evergreen: sample(&evergreen_map, PLAINS.evergreen),
+                dry_foliage: sample(&dry_map, PLAINS.dry_foliage),
                 water: PLAINS.water,
                 water_alpha: PLAINS.water_alpha,
             };
@@ -150,6 +154,9 @@ impl BiomeTable {
                 };
                 appearance("minecraft:grass_appearance", &mut c.grass);
                 appearance("minecraft:foliage_appearance", &mut c.foliage);
+                if let Some(rgb) = comps.and_then(|c| c.get("minecraft:dry_foliage_color")).and_then(|a| a.get("color")).and_then(Value::as_str).and_then(parse_color) {
+                    c.dry_foliage = rgb;
+                }
                 if let Some(w) = comps.and_then(|c| c.get("minecraft:water_appearance")) {
                     if let Some(rgb) = w.get("surface_color").and_then(Value::as_str).and_then(parse_color) {
                         c.water = rgb;
@@ -186,6 +193,7 @@ impl BiomeTable {
             TintKind::Foliage => c.foliage,
             TintKind::Birch => c.birch,
             TintKind::Evergreen => c.evergreen,
+            TintKind::DryFoliage => c.dry_foliage,
             TintKind::Water => return [c.water[0], c.water[1], c.water[2], (c.water_alpha * 255.0) as u8],
         };
         [rgb[0], rgb[1], rgb[2], 255]

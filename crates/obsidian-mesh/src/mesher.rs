@@ -1,11 +1,12 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use obsidian_assets::biome::BiomeTable;
 use obsidian_assets::{BlockTextures, Face, Material, TextureSet, TintKind};
-use obsidian_core::{ChunkPos, LocalPos};
+use obsidian_core::LocalPos;
+use obsidian_world::shape::{self, Aabb};
 use obsidian_world::{BlockId, BlockRegistry, BlockShape, ChunkColumn, StateValue};
 
+use crate::light::{self, LightVolume, O, R, idx};
 use crate::{SectionMesh, Vertex};
 
 /// A column and its eight neighbours. A missing neighbour is treated as air,
@@ -20,72 +21,71 @@ impl Neighborhood {
     pub fn center(&self) -> &ChunkColumn {
         self.columns[1][1].as_deref().expect("neighbourhood without a centre column")
     }
-}
 
-/// Padded copy of a section plus one block on every side.
-const P: usize = 18;
-
-struct Padded {
-    blocks: Vec<BlockId>,
-}
-
-impl Padded {
-    fn idx(x: i32, y: i32, z: i32) -> usize {
-        ((y + 1) as usize * P + (z + 1) as usize) * P + (x + 1) as usize
+    /// Column holding region-relative x/z (-16..32).
+    fn column(&self, x: i32, z: i32) -> Option<(&ChunkColumn, u8, u8)> {
+        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+        let col = self.columns.get((cz + 1) as usize)?.get((cx + 1) as usize)?.as_deref()?;
+        Some((col, x.rem_euclid(16) as u8, z.rem_euclid(16) as u8))
     }
 
+    /// Biome id at section-relative coordinates (x/z may reach into neighbours).
+    fn biome(&self, section_y: i8, x: i32, y: i32, z: i32) -> Option<u32> {
+        let (col, lx, lz) = self.column(x, z)?;
+        let sy = section_y as i32 + y.div_euclid(16);
+        col.biomes(sy as i8).map(|b| b.get(LocalPos::new(lx, y.rem_euclid(16) as u8, lz)))
+    }
+}
+
+/// Block ids of the light region around one section (see [`light`]).
+struct Region {
+    ids: Vec<BlockId>,
+}
+
+impl Region {
+    /// Section-relative coordinates, -16..32 on each axis.
+    #[inline]
     fn get(&self, x: i32, y: i32, z: i32) -> BlockId {
-        self.blocks[Self::idx(x, y, z)]
+        self.ids[ridx(x, y, z)]
     }
 }
 
-fn gather(n: &Neighborhood, section_y: i8) -> Padded {
-    let center = n.center();
-    let base = ChunkPos::new(center.pos().x, center.pos().z);
-    let mut blocks = vec![BlockId::AIR; P * P * P];
+#[inline]
+fn ridx(x: i32, y: i32, z: i32) -> usize {
+    idx((x + O) as usize, (y + O) as usize, (z + O) as usize)
+}
+
+fn gather(n: &Neighborhood, section_y: i8) -> Region {
+    let mut ids = vec![BlockId::AIR; R * R * R];
     for dz in -1i32..=1 {
         for dx in -1i32..=1 {
             let Some(col) = n.columns[(dz + 1) as usize][(dx + 1) as usize].as_deref() else { continue };
-            debug_assert_eq!(col.pos(), base.offset(dx, dz));
-            let xr = match dx {
-                -1 => 15..16,
-                0 => 0..16,
-                _ => 0..1,
-            };
-            let zr = match dz {
-                -1 => 15..16,
-                0 => 0..16,
-                _ => 0..1,
-            };
-            for sy in [section_y as i32 - 1, section_y as i32, section_y as i32 + 1] {
-                let Some(sub) = col.subchunk(sy as i8) else { continue };
-                let yr = match sy - section_y as i32 {
-                    -1 => 15..16,
-                    0 => 0..16,
-                    _ => 0..1,
-                };
-                for lx in xr.clone() {
-                    for lz in zr.clone() {
-                        for ly in yr.clone() {
+            for dy in -1i32..=1 {
+                let Some(sub) = col.subchunk((section_y as i32 + dy) as i8) else { continue };
+                if sub.is_empty() {
+                    continue;
+                }
+                for ly in 0..16i32 {
+                    for lz in 0..16i32 {
+                        for lx in 0..16i32 {
                             let b = sub.block(LocalPos::new(lx as u8, ly as u8, lz as u8));
-                            let x = lx + dx * 16;
-                            let z = lz + dz * 16;
-                            let y = ly + (sy - section_y as i32) * 16;
-                            blocks[Padded::idx(x, y, z)] = b;
+                            if !b.is_air() {
+                                ids[ridx(lx + dx * 16, ly + dy * 16, lz + dz * 16)] = b;
+                            }
                         }
                     }
                 }
             }
         }
     }
-    Padded { blocks }
+    Region { ids }
 }
 
 /// Bit in [`Vertex::flags`]: the layer's alpha is an overlay mask; the
 /// shader tints only where alpha is set and draws the face opaque.
 pub const FLAG_OVERLAY: u8 = 1 << 1;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Info {
     shape: BlockShape,
     tex: BlockTextures,
@@ -97,30 +97,51 @@ struct Info {
     blend: bool,
     /// `pillar_axis` / `axis`: 0 = y (default), 1 = x, 2 = z.
     axis: u8,
+    /// Light filtering, 0..=15.
+    opacity: u8,
+    emit: u8,
+    boxes: Vec<Aabb>,
 }
 
-const AIR_INFO: Info = Info {
-    shape: BlockShape::Air,
-    tex: BlockTextures { layers: [0; 6], tint_mask: 0, overlay_mask: 0, tint: TintKind::None, material: Material::Opaque, placeholder: false },
-    liquid_family: 0,
-    occludes: false,
-    blend: false,
-    axis: 0,
-};
+fn air_info() -> Info {
+    Info {
+        shape: BlockShape::Air,
+        tex: BlockTextures { layers: [0; 6], tint_mask: 0, overlay_mask: 0, tint: TintKind::None, material: Material::Opaque, placeholder: false },
+        liquid_family: 0,
+        occludes: false,
+        blend: false,
+        axis: 0,
+        opacity: 0,
+        emit: 0,
+        boxes: Vec::new(),
+
+    }
+}
 
 struct Cache<'a> {
     registry: &'a BlockRegistry,
     textures: &'a TextureSet,
-    map: HashMap<BlockId, Info>,
+    infos: Vec<Option<Box<Info>>>,
 }
 
 impl Cache<'_> {
-    fn info(&mut self, id: BlockId) -> Info {
-        if let Some(i) = self.map.get(&id) {
-            return *i;
+    fn info(&mut self, id: BlockId) -> &Info {
+        let i = id.0 as usize;
+        if i >= self.infos.len() {
+            self.infos.resize_with(i + 1, || None);
+        }
+        if self.infos[i].is_none() {
+            self.infos[i] = Some(Box::new(self.build(id)));
+        }
+        self.infos[i].as_deref().unwrap()
+    }
+
+    fn build(&self, id: BlockId) -> Info {
+        if id.is_air() {
+            return air_info();
         }
         let shape = self.registry.shape(id);
-        let (name, axis) = self
+        let (name, axis, lit, candles) = self
             .registry
             .with_state(id, |s| {
                 let axis = match s.state("pillar_axis").or_else(|| s.state("axis")) {
@@ -128,41 +149,58 @@ impl Cache<'_> {
                     Some(StateValue::String(a)) if a == "z" => 2,
                     _ => 0,
                 };
-                (s.name().to_string(), axis)
+                let flag = |k: &str| matches!(s.state(k), Some(StateValue::Byte(1)) | Some(StateValue::Int(1)));
+                let candles = match s.state("candles") {
+                    Some(StateValue::Int(n)) => *n,
+                    _ => 0,
+                };
+                (s.name().to_string(), axis, flag("lit"), candles)
             })
             .unwrap_or_default();
-        let i = if matches!(shape, BlockShape::Air | BlockShape::Unsupported) {
-            Info { shape, ..AIR_INFO }
-        } else {
-            let tex = self.textures.block(&name);
-            // The texture's alpha decides cube materials; without pack
-            // textures fall back to the shape table.
-            let material = if tex.placeholder {
-                match shape {
-                    BlockShape::CutoutCube => Material::Cutout,
-                    BlockShape::TranslucentCube => Material::Blend,
-                    _ => Material::Opaque,
-                }
-            } else {
-                tex.material
-            };
-            let liquid_family = match name.as_str() {
-                "minecraft:water" | "minecraft:flowing_water" => 1,
-                "minecraft:lava" | "minecraft:flowing_lava" => 2,
-                _ => 0,
-            };
-            let cube = matches!(shape, BlockShape::Cube | BlockShape::CutoutCube | BlockShape::TranslucentCube);
-            Info {
-                shape,
-                tex,
-                liquid_family,
-                occludes: cube && material == Material::Opaque,
-                blend: (cube && material == Material::Blend) || (liquid_family == 1),
-                axis,
+        let emit = light::emission(&name, lit, candles);
+        if matches!(shape, BlockShape::Air | BlockShape::Unsupported) {
+            return Info { shape, emit, ..air_info() };
+        }
+        let tex = self.textures.block(&name);
+        // The texture's alpha decides cube materials; without pack
+        // textures fall back to the shape table.
+        let material = if tex.placeholder {
+            match shape {
+                BlockShape::CutoutCube | BlockShape::Cross | BlockShape::Pane => Material::Cutout,
+                BlockShape::TranslucentCube => Material::Blend,
+                _ => Material::Opaque,
             }
+        } else {
+            tex.material
         };
-        self.map.insert(id, i);
-        i
+        let liquid_family = match name.as_str() {
+            "minecraft:water" | "minecraft:flowing_water" => 1,
+            "minecraft:lava" | "minecraft:flowing_lava" => 2,
+            _ => 0,
+        };
+        let cube = matches!(shape, BlockShape::Cube | BlockShape::CutoutCube | BlockShape::TranslucentCube);
+        let occludes = cube && material == Material::Opaque;
+        let opacity = if occludes || liquid_family == 2 {
+            15
+        } else if liquid_family == 1 {
+            2
+        } else if cube && name.ends_with("leaves") {
+            1
+        } else {
+            0
+        };
+        Info {
+            shape,
+            tex,
+            liquid_family,
+            occludes,
+            blend: ((cube || matches!(shape, BlockShape::Boxes | BlockShape::Pane)) && material == Material::Blend) || liquid_family == 1,
+            axis,
+            opacity,
+            emit,
+            boxes: self.registry.boxes(id),
+
+        }
     }
 }
 
@@ -190,63 +228,144 @@ const UVS: [[u8; 2]; 4] = [[0, 0], [0, 16], [16, 16], [16, 0]];
 
 const AO_CURVE: [f32; 4] = [1.0, 0.8, 0.65, 0.5];
 
+/// Biome colours are averaged over this many blocks around each block
+/// (Bedrock blends across biome borders; its exact radius is a setting).
+const BLEND_RADIUS: i32 = 2;
+
+struct Ctx<'a> {
+    n: &'a Neighborhood,
+    section_y: i8,
+    region: Region,
+    light: LightVolume,
+    biomes: &'a BiomeTable,
+}
+
+impl Ctx<'_> {
+    fn light_at(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.light.at(ridx(x, y, z))
+    }
+
+    /// Biome tint averaged over the blend radius.
+    fn tint(&self, x: i32, y: i32, z: i32, kind: TintKind) -> [u8; 4] {
+        if kind == TintKind::None {
+            return [255; 4];
+        }
+        let mut sum = [0u32; 4];
+        let mut count = 0;
+        for dz in -BLEND_RADIUS..=BLEND_RADIUS {
+            for dx in -BLEND_RADIUS..=BLEND_RADIUS {
+                let b = self.n.biome(self.section_y, x + dx, y, z + dz);
+                if b.is_none() && (dx != 0 || dz != 0) {
+                    continue;
+                }
+                let t = self.biomes.tint(b, kind);
+                for c in 0..4 {
+                    sum[c] += u32::from(t[c]);
+                }
+                count += 1;
+            }
+        }
+        sum.map(|v| (v / count) as u8)
+    }
+}
+
 /// Builds the mesh of one sub-chunk. Returns `None` if nothing is visible.
 pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, textures: &TextureSet, biomes: &BiomeTable) -> Option<SectionMesh> {
     let sub = n.center().subchunk(section_y)?;
     if sub.is_empty() {
         return None;
     }
-    let padded = gather(n, section_y);
-    let biomes_store = n.center().biomes(section_y);
-    let mut cache = Cache { registry, textures, map: HashMap::new() };
+    let region = gather(n, section_y);
+    let mut cache = Cache { registry, textures, infos: Vec::new() };
+
+    // Light inputs.
+    let mut opacity = vec![0u8; R * R * R];
+    let mut emit = vec![0u8; R * R * R];
+    for (i, id) in region.ids.iter().enumerate() {
+        if !id.is_air() {
+            let info = cache.info(*id);
+            opacity[i] = info.opacity;
+            emit[i] = info.emit;
+        }
+    }
+    let sky_in = sky_entering(n, section_y, &mut cache);
+    let light = light::compute(&opacity, &emit, &sky_in);
+    let ctx = Ctx { n, section_y, region, light, biomes };
+
     let mut opaque = Builder::default();
     let mut translucent = Builder::default();
 
     for x in 0..16i32 {
         for z in 0..16i32 {
             for y in 0..16i32 {
-                let id = padded.get(x, y, z);
+                let id = ctx.region.get(x, y, z);
                 if id.is_air() {
                     continue;
                 }
-                let info = cache.info(id);
+                let info = cache.info(id).clone();
                 if matches!(info.shape, BlockShape::Air | BlockShape::Unsupported) {
                     continue;
                 }
-                let biome = biomes_store.map(|b| b.get(LocalPos::new(x as u8, y as u8, z as u8)));
-                let tint = biomes.tint(biome, info.tex.tint);
+                let tint = ctx.tint(x, y, z, info.tex.tint);
+                let target = if info.blend { &mut translucent } else { &mut opaque };
                 match info.shape {
                     BlockShape::Air | BlockShape::Unsupported => {}
-                    BlockShape::Cross => opaque.cross(x, y, z, &info.tex, tint),
+                    BlockShape::Cross => {
+                        let shade = light::brightness(ctx.light_at(x, y, z)) * 0.9;
+                        opaque.cross(x, y, z, &info.tex, tint, shade);
+                    }
                     BlockShape::Cube | BlockShape::CutoutCube | BlockShape::TranslucentCube => {
-                        let target = if info.blend { &mut translucent } else { &mut opaque };
                         for f in &FACES {
                             let [nx, ny, nz] = f.normal;
-                            let nid = padded.get(x + nx, y + ny, z + nz);
+                            let nid = ctx.region.get(x + nx, y + ny, z + nz);
                             let ninfo = cache.info(nid);
-                            // Blended blocks hide faces between copies of themselves (glass panes of
-                            // ice look solid); cutout blocks (leaves) keep them, as Bedrock's fancy mode.
-                            let hidden = ninfo.occludes || (info.blend && nid == id);
-                            if hidden {
+                            // Blended blocks hide faces between copies of themselves; cutout
+                            // blocks (leaves) keep them, as Bedrock's fancy mode.
+                            if ninfo.occludes || (info.blend && nid == id) {
                                 continue;
                             }
-                            let ao = ambient_occlusion(&padded, &mut cache, x, y, z, f);
-                            target.cube_face(x, y, z, f, &info, tint, ao, 16, 255);
+                            let shade = corner_shade(&ctx, &mut cache, x, y, z, f);
+                            target.cube_face(x, y, z, f, &info, tint, shade, 16, 255);
                         }
                     }
                     BlockShape::Liquid => {
-                        let above = cache.info(padded.get(x, y + 1, z));
-                        let top: u16 = if above.liquid_family == info.liquid_family { 16 } else { 14 };
+                        let above = cache.info(ctx.region.get(x, y + 1, z)).liquid_family;
+                        let top: u16 = if above == info.liquid_family { 16 } else { 14 };
                         // Water opacity comes from the biome; lava is opaque.
-                        let alpha = if info.blend { tint[3] } else { 255 };
+                        let alpha = if info.liquid_family == 1 { tint[3] } else { 255 };
                         let target = if alpha < 255 { &mut translucent } else { &mut opaque };
                         for f in &FACES {
                             let [nx, ny, nz] = f.normal;
-                            let ninfo = cache.info(padded.get(x + nx, y + ny, z + nz));
+                            let ninfo = cache.info(ctx.region.get(x + nx, y + ny, z + nz));
                             if ninfo.occludes || ninfo.liquid_family == info.liquid_family {
                                 continue;
                             }
-                            target.cube_face(x, y, z, f, &info, tint, [1.0; 4], top, alpha);
+                            let l = if info.liquid_family == 2 { 15 } else { ctx.light_at(x + nx, y + ny, z + nz).max(ctx.light_at(x, y, z)) };
+                            let s = f.shade * light::brightness(l);
+                            target.cube_face(x, y, z, f, &info, tint, [s; 4], top, alpha);
+                        }
+                    }
+                    BlockShape::Boxes | BlockShape::Fence | BlockShape::Wall | BlockShape::Pane => {
+                        let boxes = match info.shape {
+                            BlockShape::Boxes => info.boxes.clone(),
+                            shape => {
+                                let connect = [(0, -1), (1, 0), (0, 1), (-1, 0)].map(|(dx, dz)| {
+                                    let ni = cache.info(ctx.region.get(x + dx, y, z + dz));
+                                    ni.occludes
+                                        || match shape {
+                                            BlockShape::Fence => ni.shape == BlockShape::Fence,
+                                            _ => matches!(ni.shape, BlockShape::Wall | BlockShape::Pane),
+                                        }
+                                });
+                                match shape {
+                                    BlockShape::Fence => shape::fence_boxes(connect),
+                                    BlockShape::Pane => shape::pane_boxes(connect),
+                                    _ => registry.with_state(id, |s| shape::wall_boxes(s, connect)).unwrap_or_default(),
+                                }
+                            }
+                        };
+                        for b in &boxes {
+                            emit_box(&ctx, &mut cache, target, x, y, z, b, &info, tint);
                         }
                     }
                 }
@@ -264,13 +383,44 @@ pub fn mesh_section(n: &Neighborhood, section_y: i8, registry: &BlockRegistry, t
     (!mesh.is_empty()).then_some(mesh)
 }
 
-/// AO per corner: the two edge neighbours and the diagonal on the face's
-/// outer side. Values index [`AO_CURVE`].
-fn ambient_occlusion(p: &Padded, cache: &mut Cache<'_>, x: i32, y: i32, z: i32, f: &FaceDef) -> [f32; 4] {
+/// Sky light entering the top of the region for each region column: walks
+/// down from the world's top through the sections above the region.
+fn sky_entering(n: &Neighborhood, section_y: i8, cache: &mut Cache<'_>) -> Vec<u8> {
+    let mut out = vec![15u8; R * R];
+    let top_y = section_y as i32 + 2; // first section above the region
+    for rz in 0..R as i32 {
+        for rx in 0..R as i32 {
+            let Some((col, lx, lz)) = n.column(rx - O, rz - O) else { continue };
+            let (min, count) = (col.dimension().min_subchunk() as i32, col.dimension().subchunk_count() as i32);
+            let mut v = 15u8;
+            'down: for sy in (top_y..min + count).rev() {
+                let Some(sub) = col.subchunk(sy as i8) else { continue };
+                if sub.is_empty() {
+                    continue;
+                }
+                for ly in (0..16u8).rev() {
+                    let op = cache.info(sub.block(LocalPos::new(lx, ly, lz))).opacity;
+                    if op >= 15 {
+                        v = 0;
+                        break 'down;
+                    }
+                    v = v.saturating_sub(op);
+                }
+            }
+            out[(rx + rz * R as i32) as usize] = v;
+        }
+    }
+    out
+}
+
+/// Per-corner shade for a cube face: face direction x ambient occlusion x
+/// smooth light (the average of the four cells touching the corner in front
+/// of the face, ignoring opaque ones).
+fn corner_shade(ctx: &Ctx<'_>, cache: &mut Cache<'_>, x: i32, y: i32, z: i32, f: &FaceDef) -> [f32; 4] {
     let mut out = [1.0; 4];
     let [nx, ny, nz] = f.normal;
+    let (fx, fy, fz) = (x + nx, y + ny, z + nz);
     for (i, c) in f.corners.iter().enumerate() {
-        // For each tangent axis, step toward the corner: -1 at 0, +1 at 1.
         let mut steps = [[0i32; 3]; 2];
         let mut k = 0;
         for axis in 0..3 {
@@ -279,14 +429,52 @@ fn ambient_occlusion(p: &Padded, cache: &mut Cache<'_>, x: i32, y: i32, z: i32, 
                 k += 1;
             }
         }
-        let solid = |cache: &mut Cache<'_>, d: [i32; 3]| cache.info(p.get(x + nx + d[0], y + ny + d[1], z + nz + d[2])).occludes;
-        let s1 = solid(cache, steps[0]);
-        let s2 = solid(cache, steps[1]);
-        let corner = solid(cache, [steps[0][0] + steps[1][0], steps[0][1] + steps[1][1], steps[0][2] + steps[1][2]]);
-        let level = if s1 && s2 { 3 } else { s1 as usize + s2 as usize + corner as usize };
-        out[i] = AO_CURVE[level];
+        let diag = [steps[0][0] + steps[1][0], steps[0][1] + steps[1][1], steps[0][2] + steps[1][2]];
+        let mut solid = [false; 3];
+        let mut sum = u32::from(ctx.light_at(fx, fy, fz));
+        let mut cnt = 1;
+        for (j, d) in [steps[0], steps[1], diag].iter().enumerate() {
+            let (px, py, pz) = (fx + d[0], fy + d[1], fz + d[2]);
+            solid[j] = cache.info(ctx.region.get(px, py, pz)).occludes;
+            // The diagonal is hidden when both edges are solid.
+            if !solid[j] && !(j == 2 && solid[0] && solid[1]) {
+                sum += u32::from(ctx.light_at(px, py, pz));
+                cnt += 1;
+            }
+        }
+        let level = if solid[0] && solid[1] { 3 } else { solid[0] as usize + solid[1] as usize + solid[2] as usize };
+        let smooth = sum as f32 / cnt as f32;
+        let l = light::brightness(smooth.floor() as u8) + (light::brightness(smooth.ceil() as u8) - light::brightness(smooth.floor() as u8)) * smooth.fract();
+        out[i] = f.shade * AO_CURVE[level] * l;
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_box(ctx: &Ctx<'_>, cache: &mut Cache<'_>, target: &mut Builder, x: i32, y: i32, z: i32, b: &Aabb, info: &Info, tint: [u8; 4]) {
+    let own = ctx.light_at(x, y, z);
+    for f in &FACES {
+        let axis = f.normal.iter().position(|&v| v != 0).unwrap();
+        let positive = f.normal[axis] > 0;
+        let plane_axis = (0..3).find(|&a| b.min[a] == b.max[a]);
+        if let Some(pa) = plane_axis
+            && pa != axis
+        {
+            continue;
+        }
+        let on_edge = if positive { b.max[axis] == 16 } else { b.min[axis] == 0 };
+        let l = if on_edge && plane_axis.is_none() {
+            let [nx, ny, nz] = f.normal;
+            if cache.info(ctx.region.get(x + nx, y + ny, z + nz)).occludes {
+                continue;
+            }
+            ctx.light_at(x + nx, y + ny, z + nz).max(own)
+        } else {
+            own
+        };
+        let shade = f.shade * light::brightness(l);
+        target.box_face(x, y, z, f, b, info, tint, shade);
+    }
 }
 
 #[derive(Default)]
@@ -313,7 +501,7 @@ impl Builder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cube_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, info: &Info, tint: [u8; 4], ao: [f32; 4], top: u16, alpha: u8) {
+    fn cube_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, info: &Info, tint: [u8; 4], shade: [f32; 4], top: u16, alpha: u8) {
         let tex = &info.tex;
         let (tface, rot) = Self::oriented(f.face, info.axis);
         let color = if tex.tinted(tface) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
@@ -332,20 +520,52 @@ impl Builder {
                 pos: [(x * 16 + c[0] * 16) as u16, (y * 16) as u16 + py, (z * 16 + c[2] * 16) as u16],
                 layer: tex.layer(tface),
                 uv,
-                shade: (f.shade * ao[i] * 255.0) as u8,
+                shade: (shade[i].clamp(0.0, 1.0) * 255.0) as u8,
                 flags,
                 color: [color[0], color[1], color[2], alpha],
             });
         }
-        // Flip the split diagonal so AO interpolates without a visible seam.
-        if ao[0] + ao[2] < ao[1] + ao[3] {
+        // Flip the split diagonal so shading interpolates without a visible seam.
+        if shade[0] + shade[2] < shade[1] + shade[3] {
             self.indices.extend([base + 1, base + 2, base + 3, base + 1, base + 3, base]);
         } else {
             self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
 
-    fn cross(&mut self, x: i32, y: i32, z: i32, tex: &BlockTextures, tint: [u8; 4]) {
+    /// One face of a sub-block box; UVs are the box's position on the face,
+    /// so slabs show the matching half of the texture as in Bedrock.
+    #[allow(clippy::too_many_arguments)]
+    fn box_face(&mut self, x: i32, y: i32, z: i32, f: &FaceDef, b: &Aabb, info: &Info, tint: [u8; 4], shade: f32) {
+        let tex = &info.tex;
+        let color = if tex.tinted(f.face) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
+        let base = self.vertices.len() as u32;
+        let flags = if tex.overlay(f.face) { FLAG_OVERLAY } else { 0 } | u8::from(info.blend);
+        let alpha = 255;
+        for c in &f.corners {
+            let p = [0, 1, 2].map(|a| if c[a] == 1 { b.max[a] } else { b.min[a] });
+            let [px, py, pz] = p;
+            let uv = match f.face {
+                Face::Up => [px, pz],
+                Face::Down => [px, 16 - pz],
+                Face::North => [16 - px, 16 - py],
+                Face::South => [px, 16 - py],
+                Face::East => [16 - pz, 16 - py],
+                Face::West => [pz, 16 - py],
+            };
+            self.vertices.push(Vertex {
+                pos: [(x * 16) as u16 + u16::from(px), (y * 16) as u16 + u16::from(py), (z * 16) as u16 + u16::from(pz)],
+                layer: tex.layer(f.face),
+                uv,
+                shade: (shade.clamp(0.0, 1.0) * 255.0) as u8,
+                flags,
+                color: [color[0], color[1], color[2], alpha],
+            });
+        }
+        self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn cross(&mut self, x: i32, y: i32, z: i32, tex: &BlockTextures, tint: [u8; 4], shade: f32) {
         let tint = if tex.tinted(Face::North) { [tint[0], tint[1], tint[2]] } else { [255; 3] };
         let layer = tex.layer(Face::North);
         let (bx, by, bz) = ((x * 16) as u16, (y * 16) as u16, (z * 16) as u16);
@@ -359,7 +579,7 @@ impl Builder {
                     pos: [bx + cx, by + cy, bz + cz],
                     layer,
                     uv,
-                    shade: 230,
+                    shade: (shade.clamp(0.0, 1.0) * 255.0) as u8,
                     flags: 0,
                     color: [tint[0], tint[1], tint[2], 255],
                 });
@@ -377,7 +597,7 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obsidian_core::{BlockPos, Dimension};
+    use obsidian_core::{BlockPos, ChunkPos, Dimension};
 
     fn hood(col: ChunkColumn) -> Neighborhood {
         let mut columns: [[Option<Arc<ChunkColumn>>; 3]; 3] = Default::default();
@@ -435,7 +655,7 @@ mod tests {
         let r = BlockRegistry::new();
         let t = TextureSet::placeholders();
         let water = r.intern_name("minecraft:water");
-        let stairs = r.intern_name("minecraft:oak_stairs");
+        let stairs = r.intern_name("minecraft:oak_fence_gate");
         let grass = r.intern_name("minecraft:short_grass");
         let mut c = ChunkColumn::new(ChunkPos::new(0, 0), Dimension::Overworld);
         c.set_block(BlockPos::new(0, 0, 0), water);
@@ -445,7 +665,7 @@ mod tests {
         let m = mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap();
         // Two water blocks: 10 faces (shared face removed), all translucent.
         assert_eq!(m.translucent_indices() as usize / 6, 10);
-        // Grass: two planes, both windings = 4 quads; stairs: nothing.
+        // Grass: two planes, both windings = 4 quads; fence gate (no model): nothing.
         assert_eq!(m.opaque_indices as usize / 6, 4);
         // Water top sits at 14/16 with air above.
         assert!(m.vertices.iter().any(|v| v.pos[1] == 14));
@@ -475,5 +695,44 @@ mod tests {
         assert_eq!(Builder::oriented(Face::Up, 1).0, Face::North);
         assert_eq!(Builder::oriented(Face::North, 2).0, Face::Up);
         assert_eq!(Builder::oriented(Face::East, 2), (Face::East, 1));
+    }
+
+    #[test]
+    fn a_roof_darkens_the_ground_and_a_torch_lights_it() {
+        let r = BlockRegistry::new();
+        let t = TextureSet::placeholders();
+        let stone = r.intern_name("minecraft:stone");
+        let mut c = ChunkColumn::new(ChunkPos::new(0, 0), Dimension::Overworld);
+        for x in 0..16 {
+            for z in 0..16 {
+                c.set_block(BlockPos::new(x, 0, z), stone);
+                c.set_block(BlockPos::new(x, 8, z), stone);
+            }
+        }
+        let top_shade = |m: &SectionMesh| m.vertices.iter().filter(|v| v.pos[1] == 16 && v.pos[0] == 8 * 16 && v.pos[2] == 8 * 16).map(|v| v.shade).max().unwrap();
+        let dark = top_shade(&mesh_section(&hood(c.clone()), 0, &r, &t, &BiomeTable::fallback()).unwrap());
+        c.set_block(BlockPos::new(8, 1, 8), r.intern_name("minecraft:torch"));
+        let lit = top_shade(&mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap());
+        // Sky light leaks in from the open sides: 8 blocks in it is level 7.
+        assert!(dark < 100, "covered floor is dark ({dark})");
+        assert!(lit > dark + 80, "torch lights the floor ({dark} -> {lit})");
+    }
+
+    #[test]
+    fn slabs_and_fences_have_geometry() {
+        let r = BlockRegistry::new();
+        let t = TextureSet::placeholders();
+        let slab = r.intern(obsidian_world::BlockState::new("minecraft:oak_slab", vec![("minecraft:vertical_half".into(), StateValue::String("bottom".into()))]));
+        let fence = r.intern_name("minecraft:oak_fence");
+        let mut c = ChunkColumn::new(ChunkPos::new(0, 0), Dimension::Overworld);
+        c.set_block(BlockPos::new(2, 0, 2), slab);
+        let m = mesh_section(&hood(c.clone()), 0, &r, &t, &BiomeTable::fallback()).unwrap();
+        assert_eq!(quads(&m), 6);
+        assert_eq!(m.vertices.iter().map(|v| v.pos[1]).max(), Some(8), "half height");
+        c.set_block(BlockPos::new(5, 0, 5), fence);
+        c.set_block(BlockPos::new(6, 0, 5), fence);
+        let m = mesh_section(&hood(c), 0, &r, &t, &BiomeTable::fallback()).unwrap();
+        // slab 6 + two posts (6 each) + two bars each way (6 each x 2 x 2).
+        assert_eq!(quads(&m), 6 + 12 + 24);
     }
 }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::RwLock;
 
-use crate::shape::{self, BlockShape};
+use crate::shape::{self, Aabb, BlockShape};
 
 /// A block-state property value. Bedrock stores states as NBT byte, int or
 /// string tags; the distinction is kept because it is part of the identity.
@@ -95,6 +95,7 @@ impl BlockId {
 struct Entry {
     state: BlockState,
     shape: BlockShape,
+    boxes: Vec<Aabb>,
 }
 
 /// Interns block states. Append-only: an id, once handed out, stays valid
@@ -133,9 +134,9 @@ impl BlockRegistry {
             return id;
         }
         let id = BlockId(u32::try_from(inner.entries.len()).expect("block registry overflow"));
-        let shape = shape::shape_of(&state);
+        let (shape, boxes) = shape::model_of(&state);
         inner.lookup.insert(state.clone(), id);
-        inner.entries.push(Entry { state, shape });
+        inner.entries.push(Entry { state, shape, boxes });
         id
     }
 
@@ -150,6 +151,11 @@ impl BlockRegistry {
 
     pub fn shape(&self, id: BlockId) -> BlockShape {
         self.inner.read().unwrap().entries.get(id.0 as usize).map_or(BlockShape::Unsupported, |e| e.shape)
+    }
+
+    /// Boxes of a [`BlockShape::Boxes`] block (empty for other shapes).
+    pub fn boxes(&self, id: BlockId) -> Vec<Aabb> {
+        self.inner.read().unwrap().entries.get(id.0 as usize).map(|e| e.boxes.clone()).unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {

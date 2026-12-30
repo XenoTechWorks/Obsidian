@@ -5,9 +5,9 @@
 //! (alpha-tested) pipeline and the rest by the translucent one.
 //!
 //! Shading is directional face brightness times per-vertex ambient
-//! occlusion. Bedrock's sky and block light are not implemented yet, so
-//! enclosed spaces are not darkened.
+//! occlusion times smooth sky/block light (see [`light`]).
 
+pub mod light;
 mod mesher;
 mod vertex;
 

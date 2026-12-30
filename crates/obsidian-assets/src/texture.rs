@@ -58,6 +58,8 @@ pub enum TintKind {
     Birch,
     /// Spruce leaves (`textures/colormap/evergreen.png`).
     Evergreen,
+    /// Leaf litter (`textures/colormap/dry_foliage.png`).
+    DryFoliage,
     Water,
 }
 
@@ -494,6 +496,7 @@ fn tint_of(short: &str) -> (TintKind, u8) {
         "vine" | "oak_leaves" | "jungle_leaves" | "acacia_leaves" | "dark_oak_leaves" | "mangrove_leaves" | "leaves" | "leaves2" => (TintKind::Foliage, ALL),
         "birch_leaves" => (TintKind::Birch, ALL),
         "spruce_leaves" => (TintKind::Evergreen, ALL),
+        "leaf_litter" => (TintKind::DryFoliage, ALL),
         _ => (TintKind::None, 0),
     }
 }
